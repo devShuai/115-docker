@@ -342,6 +342,7 @@ curl -u 115 -H 'Content-Type: application/json' \
 | `VNC_PASSWORD` | `PASSWORD` | 必填；Kasm 为 8～128 位字母数字，legacy 恰好 8 位 |
 | `REMOTE_USER` / `REMOTE_BACKEND` | 同名 | `115` / `kasm`；后端可改为 `legacy` |
 | `ENABLE_DOWNLOAD_API` | 同名 | `true`；关闭后下载接口和登录保持都会停止 |
+| `AUTO_DOWNLOAD_SINGLE` | 同名 | `true`；单文件云下载完成后自动下载到 NAS 的初始开关（之后可在下载页或 `/api/settings` 持久化修改） |
 | — | `KEEP_115_LOGIN` | `true`；设为 `false` 关闭自动保持登录 |
 | `AUTO_START` | 同名 | `true`；容器启动时自动打开 115 浏览器 |
 | `TZ` | 同名 | `Asia/Shanghai`；留空也使用北京时间 |
