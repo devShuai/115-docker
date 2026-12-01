@@ -222,6 +222,11 @@ def show_watch(data, _):
         print(f"  {task.get('status', ''):<16} {task.get('name', '')}{note}")
 
 
+def show_settings(data, _):
+    state = "已开启" if data.get("auto_single") else "已关闭"
+    print(f"单文件云下载完成后自动下载到 NAS：{state}")
+
+
 def show_download(data, _):
     print(f"已开始下载 {data.get('count', 1)} 项到 NAS：" + "、".join(data.get("names") or [data.get("name", "")]))
 
@@ -234,6 +239,8 @@ def show_add(data, _):
     message = f"已添加 {data.get('added', 0)} 个云下载任务"
     if data.get("to_nas"):
         message += "，完成后自动下到 NAS"
+    elif data.get("auto_single"):
+        message += "，单文件完成后自动下到 NAS"
     if data.get("failed"):
         message += "；未添加：" + "；".join(item.get("error", "") for item in data["failed"])
     print(message)
@@ -246,7 +253,8 @@ def run(args):
     if args.command == "status":
         return api.request("GET", "/api/status"), show_status
     if args.command == "add":
-        return api.request("POST", "/api/offline", {"links": "\n".join(args.links), "to_nas": args.to_nas}), show_add
+        body = _clean({"links": "\n".join(args.links), "to_nas": args.to_nas, "single_to_nas": args.single_to_nas})
+        return api.request("POST", "/api/offline", body), show_add
     if args.command == "offline":
         query = {"state": args.state, "page": args.page, "q": args.q}
         return api.request("GET", "/api/offline", query=query), show_offline
@@ -288,6 +296,9 @@ def run(args):
         return api.request("POST", "/api/local/delete", {"ids": args.ids}), show_local_delete
     if args.command == "watch":
         return api.request("GET", "/api/watch"), show_watch
+    if args.command == "settings":
+        body = {} if args.auto_single is None else {"auto_single": args.auto_single}
+        return api.request("POST", "/api/settings", body), show_settings
     if args.command == "raw":
         body = json.loads(args.data) if args.data else None
         return api.request(args.method.upper(), args.path, body), None
@@ -340,6 +351,11 @@ def build_parser():
     add = sub.add_parser("add", help="把链接加入 115 云下载")
     add.add_argument("links", nargs="+")
     add.add_argument("--to-nas", action="store_true", help="完成后整体下到 NAS")
+    add_single = add.add_mutually_exclusive_group()
+    add_single.add_argument("--single-to-nas", dest="single_to_nas", action="store_true", default=None,
+                            help="仅当结果为单文件时自动下到 NAS")
+    add_single.add_argument("--no-single-to-nas", dest="single_to_nas", action="store_false",
+                            help="本次禁用单文件自动下到 NAS")
     offline = sub.add_parser("offline", help="云下载任务列表")
     offline.add_argument("--state", choices=("recent", "running", "failed", "done", "all"),
                          help="默认 recent：进行中、失败、已完成各取最新一页")
@@ -384,6 +400,12 @@ def build_parser():
     local_delete = sub.add_parser("local-delete", help="删除 NAS 上下载好的文件（不能恢复）")
     local_delete.add_argument("ids", nargs="+", type=int, help="local 列表里的 id")
     sub.add_parser("watch", help="等待下到 NAS 的任务")
+    settings = sub.add_parser("settings", help="查看或修改自动下载设置")
+    sgroup = settings.add_mutually_exclusive_group()
+    sgroup.add_argument("--auto-single", dest="auto_single", action="store_true", default=None,
+                        help="开启单文件云下载完成后自动下载到 NAS")
+    sgroup.add_argument("--no-auto-single", dest="auto_single", action="store_false",
+                        help="关闭单文件云下载完成后自动下载到 NAS")
     raw = sub.add_parser("raw", help="直接调用任意接口")
     raw.add_argument("method")
     raw.add_argument("path")

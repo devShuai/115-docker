@@ -57,6 +57,35 @@ class LinkTests(unittest.TestCase):
             "https://example.com/a%20b.mkv",
         ])
 
+    def test_offline_links_handle_tricky_special_chars_without_corruption(self):
+        # Magnet with brackets, unencoded &, #, stray %, URL-like prefix in dn, and zero-width space
+        tricky_magnet = (
+            "\u200bmagnet:?xt=urn:btih:" + "e" * 40
+            + "&dn=[HD https://site.example] Title (1080p) & Extra #1 100%26ok 50%.mp4"
+            + "&tr=http://tracker.example/announce?pk=1&uid=2\u200b"
+        )
+        # ED2K with @, spaces, brackets, &, missing slash or glued comment suffix after |/
+        ed2k_no_slash = f"ed2k://|file|site.com@CODE-001 [HD] (1) & 100%.mp4|456|{'F' * 32}|"
+        ed2k_glued = f"ed2k://|file|CODE-002 中文.mp4|789|{'A' * 32}|/|/备注"
+        # HTTP preserving %2F and %26 without decoding them
+        http_pct = "https://example.com/a%2Fb/[tag] file.mkv?k=x%26y&m=1 2"
+        parsed = links.offline_links("\n".join((tricky_magnet, ed2k_no_slash, ed2k_glued, http_pct)))
+        self.assertEqual(parsed, [
+            "magnet:?xt=urn:btih:" + "e" * 40
+            + "&dn=%5BHD%20https%3A%2F%2Fsite.example%5D%20Title%20%281080p%29%20%26%20Extra%20%231%20100%26ok%2050%25.mp4"
+            + "&tr=http://tracker.example/announce?pk=1%26uid=2",
+            f"ed2k://|file|{quote('site.com@CODE-001 [HD] (1) & 100%.mp4')}|456|{'F' * 32}|/",
+            f"ed2k://|file|{quote('CODE-002 中文.mp4')}|789|{'A' * 32}|/",
+            "https://example.com/a%2Fb/%5Btag%5D%20file.mkv?k=x%26y&m=1%202",
+        ])
+        # Truncated ed2k or two separate links on one line are still rejected
+        for bad in ("ed2k://|file|truncated_name_only",
+                    f"{MAGNET} {MAGNET}",
+                    f"{MAGNET} https://example.com/b.mkv",
+                    f"ed2k://|file|a.mkv|123|{'B' * 32}|/ https://example.com/b.mkv"):
+            with self.assertRaises(ValueError, msg=bad):
+                links.offline_links(bad)
+
     def test_drive_path(self):
         self.assertEqual(links.drive_path(" /电影//2024\\合集/ "), ["电影", "2024", "合集"])
         for text in ("", "/", "/a/../b", "./x"):
@@ -453,15 +482,22 @@ class ClientTests(unittest.TestCase):
 
 
 class FakeCloud:
-    def __init__(self, tasks=(), result=None):
+    def __init__(self, tasks=(), result=None, listings=None):
         self.tasks, self.result, self.downloads, self.calls = list(tasks), result, [], []
+        self.listings = dict(listings or {})
 
     def offline_find(self, hashes, pages=5):
         self.calls.append(("find", set(hashes), pages))
         return {task["info_hash"]: task for task in self.tasks if task["info_hash"] in hashes}
 
     def offline_result(self, task):
+        if isinstance(self.result, dict) and task["info_hash"] in self.result:
+            return self.result[task["info_hash"]]
         return self.result
+
+    def browse_drive(self, cid, offset=0, order=None):
+        self.calls.append(("browse", cid))
+        return self.listings.get(str(cid), {"items": [], "truncated": False})
 
     def download(self, items):
         self.downloads.append(items)
@@ -533,13 +569,58 @@ class WatcherTests(unittest.TestCase):
         self.now += jobs.FAST_SECONDS
         self.assertEqual(watcher.delay(), watcher.interval)
 
+    def test_single_file_mode_downloads_single_files_and_skips_multi_file_folders(self):
+        tasks = [
+            {"info_hash": "single_file", "name": "solo.mp4", "status": 2, "file_id": "10"},
+            {"info_hash": "one_in_dir", "name": "wrapper", "status": 2, "file_id": "20"},
+            {"info_hash": "multi_dir", "name": "pack", "status": 2, "file_id": "30"},
+        ]
+        results = {
+            "single_file": {"n": "solo.mp4", "pc": "pcs1", "is_dir": False},
+            "one_in_dir": {"n": "wrapper", "pc": "pcd2", "is_dir": True},
+            "multi_dir": {"n": "pack", "pc": "pcd3", "is_dir": True},
+        }
+        listings = {
+            "20": {"truncated": False, "items": [{"name": "inner.mkv", "pc": "pci2", "is_dir": False}]},
+            "30": {"truncated": False, "items": [
+                {"name": "ep1.mkv", "pc": "pce1", "is_dir": False},
+                {"name": "ep2.mkv", "pc": "pce2", "is_dir": False},
+            ]},
+        }
+        cloud = FakeCloud(tasks=tasks, result=results, listings=listings)
+        watcher = self.watcher(cloud)
+        self.assertTrue(watcher.auto_single)
+        watcher.watch([{"info_hash": t["info_hash"], "name": t["name"]} for t in tasks], mode="single")
+        watcher.tick()
+        self.assertEqual(cloud.downloads, [
+            [{"n": "solo.mp4", "pc": "pcs1", "is_dir": False}],
+            [{"n": "inner.mkv", "pc": "pci2", "is_dir": False}],
+        ])
+        states = {t["hash"]: t["status"] for t in watcher.snapshot()}
+        self.assertEqual(states, {"single_file": jobs.SENT, "one_in_dir": jobs.SENT})
+        # Toggling auto_single off persists and drops pending single-mode tasks while keeping whole-task watches.
+        watcher.watch([{"info_hash": "pending_single", "name": "s"}, {"info_hash": "pending_all", "name": "a"}], mode="single")
+        watcher.watch([{"info_hash": "pending_all", "name": "a"}], mode="all")
+        watcher.set_auto_single(False)
+        reloaded = self.watcher(FakeCloud())
+        self.assertFalse(reloaded.auto_single)
+        remaining = {t["hash"] for t in reloaded.snapshot() if t["status"] == jobs.WAITING}
+        self.assertEqual(remaining, {"pending_all"})
+
 
 class FakeWatcher:
-    def __init__(self):
+    def __init__(self, auto_single=True):
         self.watched = []
+        self.modes = []
+        self.auto_single = auto_single
 
-    def watch(self, added):
+    def set_auto_single(self, enabled):
+        self.auto_single = bool(enabled)
+        return self.auto_single
+
+    def watch(self, added, mode="all"):
         self.watched.extend(added)
+        self.modes.append((mode, [item.get("info_hash") for item in added]))
 
     def snapshot(self):
         return [{"hash": "h1", "name": "n", "status": jobs.WAITING}]
@@ -770,7 +851,7 @@ class ServerTests(unittest.TestCase):
     def test_complete_reference_and_openapi_cover_every_operation(self):
         spec = json.loads(self.request("GET", "/openapi.json")[2])
         docs = json.loads(self.request("GET", "/api/endpoints")[2])
-        self.assertEqual(len(docs["endpoints"]), 17)
+        self.assertEqual(len(docs["endpoints"]), 18)
         self.assertEqual(spec["security"], [{"desktopBasic": []}])
         for item in docs["endpoints"]:
             operation = spec["paths"][item["path"]][item["method"].lower()]
@@ -859,6 +940,17 @@ class ServerTests(unittest.TestCase):
         status, data = self.post("/api/offline", {"links": "not a link"})
         self.assertEqual(status, 400)
         self.assertIn("无法识别", data["error"])
+        # Settings toggle & single-file watch behavior on POST /api/offline
+        self.assertEqual(json.loads(self.request("GET", "/api/settings")[2]), {"auto_single": True})
+        self.assertTrue(json.loads(self.request("GET", "/api/status")[2])["auto_single"])
+        status, data = self.post("/api/offline", {"links": MAGNET})
+        self.assertEqual((status, data["to_nas"], data["auto_single"]), (200, False, True))
+        self.assertEqual(self.watcher.modes[-1], ("single", ["h1"]))
+        self.assertEqual(self.post("/api/settings", {"auto_single": False}), (200, {"auto_single": False}))
+        status, data = self.post("/api/offline", {"links": MAGNET})
+        self.assertEqual((status, data["auto_single"]), (200, False))
+        self.assertEqual(self.post("/api/settings", {"auto_single": "yes"})[0], 400)
+        self.assertEqual(self.post("/api/offline", {"links": MAGNET, "single_to_nas": "no"})[0], 400)
 
     def test_inspect_and_browse(self):
         status, data = self.post("/api/inspect", {"text": MAGNET})
@@ -1194,6 +1286,10 @@ class CliTests(unittest.TestCase):
         self.assertIn(f"进行中 {10 + client.RUNNING} · 失败 {10 + client.FAILED} · 已完成 {10 + client.DONE}", out)
         self.run_cli("offline", "--state", "done", "--page", "2")
         self.assertEqual(self.cloud.calls[-1], ("lists", [(client.DONE, 2)]))
+        code, out = self.run_cli("settings", "--no-auto-single")
+        self.assertEqual((code, out.strip()), (0, "单文件云下载完成后自动下载到 NAS：已关闭"))
+        code, out = self.run_cli("--json", "settings", "--auto-single")
+        self.assertEqual((code, json.loads(out)), (0, {"auto_single": True}))
 
     def test_search_and_task_search(self):
         code, out = self.run_cli("--json", "search", "a", "--offset", "100", "--cid", "7")

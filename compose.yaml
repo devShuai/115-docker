@@ -30,6 +30,7 @@ services:
       PASSWORD: ${VNC_PASSWORD:?Set VNC_PASSWORD in .env; see .env.example for backend password rules}
       AUTO_START: ${AUTO_START:-true}
       ENABLE_DOWNLOAD_API: ${ENABLE_DOWNLOAD_API:-true}
+      AUTO_DOWNLOAD_SINGLE: ${AUTO_DOWNLOAD_SINGLE:-true}
       DISPLAY_WIDTH: ${DISPLAY_WIDTH:-1600}
       DISPLAY_HEIGHT: ${DISPLAY_HEIGHT:-900}
       TZ: ${TZ:-Asia/Shanghai}

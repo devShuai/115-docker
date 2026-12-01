@@ -414,7 +414,10 @@ class App:
 
     def get(self, path, query):
         if path == "/api/status":
-            return {**self.cloud.status(), "version": VERSION}
+            return {**self.cloud.status(), "version": VERSION,
+                    "auto_single": bool(getattr(self.watcher, "auto_single", True))}
+        if path == "/api/settings":
+            return {"auto_single": bool(getattr(self.watcher, "auto_single", True))}
         if path == "/api/endpoints":
             return apidocs.reference()
         if path == "/openapi.json":
@@ -508,18 +511,32 @@ class App:
         return listing
 
     def post(self, path, body):
+        if path == "/api/settings":
+            if "auto_single" in body:
+                if not isinstance(body["auto_single"], bool):
+                    raise ValueError("auto_single 必须是布尔值")
+                self.watcher.set_auto_single(body["auto_single"])
+            return {"auto_single": bool(getattr(self.watcher, "auto_single", True))}
         if path == "/api/offline":
             urls = links.offline_links(_text(body.get("links")))
+            to_nas = bool(body.get("to_nas"))
+            single_opt = body.get("single_to_nas")
+            if single_opt is not None and not isinstance(single_opt, bool):
+                raise ValueError("single_to_nas 必须是布尔值")
+            default_single = bool(getattr(self.watcher, "auto_single", True))
+            auto_single = False if to_nas else (default_single if single_opt is None else single_opt)
             result = self.cloud.add_offline(urls)
             added = [item for item in result.get("result") or [] if item.get("state")]
             failed = [{"url": item.get("url", ""), "error": item.get("error_msg") or item.get("error") or "失败",
                        "hash": item.get("info_hash") or ""}
                       for item in result.get("result") or [] if not item.get("state")]
-            if body.get("to_nas"):
+            if to_nas:
                 self.watcher.watch(added)
+            elif auto_single and added:
+                self.watcher.watch(added, mode="single")
             self.forget_scans()
             return {"added": len(added) if result.get("result") else len(urls), "failed": failed,
-                    "to_nas": bool(body.get("to_nas")),
+                    "to_nas": to_nas, "auto_single": auto_single,
                     "tasks": [{"hash": item["info_hash"], "name": item.get("name") or item.get("url", "")}
                               for item in added if item.get("info_hash")]}
         if path == "/api/inspect":

@@ -174,12 +174,16 @@ function paint(node, {state, live, name, folder, right, bar, meta, action, selec
 
 /* ---------- Login state and NAS transfers ---------- */
 
+let autoSingleSaving = false;
 async function refreshStatus() {
   const login = $("login");
   try {
     const status = await api("api/status");
     // Releases are X.Y.Z; main builds say edge-<commit>.
     $("version").textContent = /^\d/.test(status.version || "") ? "v" + status.version : status.version || "";
+    if (!autoSingleSaving && typeof status.auto_single === "boolean") {
+      $("auto-single").checked = status.auto_single;
+    }
     const [kind, text] = !status.browser ? ["bad", "115 浏览器未运行"]
       : status.logged_in === false ? ["warn", "115 未登录，请先在远程桌面扫码登录"]
       : status.logged_in ? ["ok", "115 已登录"] : ["", "115 浏览器运行中"];
@@ -403,11 +407,11 @@ function updateWaiting() {
     if (task.state === "failed" || task.auto === "云下载失败") {
       waiting.delete(hash);
       say("云下载失败：" + task.name + (task.text ? "（" + task.text + "）" : ""), false);
-    } else if (entry.auto && task.auto === "已开始下载到 NAS") {
+    } else if (task.auto === "已开始下载到 NAS") {
       waiting.delete(hash);
       say("云下载已完成，开始下载到 NAS：" + task.name, true);
       boost();
-    } else if (!entry.auto && task.ready && waiting.size === 1 && !picker.listing && !picker.busy) {
+    } else if (!entry.auto && task.auto !== "等待云下载完成" && task.ready && waiting.size === 1 && !picker.listing && !picker.busy) {
       // A single new task finished (115 often finishes known files at once): show what it contains.
       openOffline(hash);
     }
@@ -415,15 +419,20 @@ function updateWaiting() {
   const entries = [...waiting.entries()];
   $("waiting").hidden = !entries.length;
   $("waiting-head").textContent = entries.every(([, entry]) => entry.auto)
-    ? "等待云下载完成，完成后会自动下载到 NAS" : "等待云下载完成，完成后可以选择要下载到 NAS 的内容";
+    ? "等待云下载完成，完成后会自动下载到 NAS"
+    : entries.every(([, entry]) => entry.auto || entry.autoSingle)
+    ? "等待云下载完成，单文件会自动下载到 NAS，多文件目录可选择内容"
+    : "等待云下载完成，完成后可以选择要下载到 NAS 的内容";
   sync($("waiting-list"), entries, ([hash]) => hash, (node, [hash, entry]) => cloudRow(node, entry.task ||
-    {hash, name: entry.name, state: "waiting", percent: 0, text: "已提交", auto: entry.auto ? "等待云下载完成" : ""}), "");
+    {hash, name: entry.name, state: "waiting", percent: 0, text: "已提交", auto: entry.auto || entry.autoSingle ? "等待云下载完成" : ""}), "");
 }
 
 async function addLinks(text) {
   const auto = $("auto").checked;
   const data = await api("api/offline", {links: text, to_nas: auto});
-  for (const task of data.tasks) waiting.set(task.hash, {name: task.name, auto, since: Date.now()});
+  for (const task of data.tasks) {
+    waiting.set(task.hash, {name: task.name, auto, autoSingle: !!data.auto_single, since: Date.now()});
+  }
   const failed = data.failed.map((item) => item.error).join("；");
   say((data.added ? "已添加 " + data.added + " 个云下载任务" : "没有添加新任务")
       + (failed ? "；" + data.failed.length + " 个未添加：" + failed : ""), !!data.added);
@@ -957,6 +966,7 @@ function updateKind() {
   $("go").textContent = kind ? kind.action : "解析";
   $("kind").textContent = kind ? kind.label : "";
   $("auto-wrap").hidden = !kind || kind.kind !== "links";
+  $("auto-single-wrap").hidden = !!kind && kind.kind !== "links";
   $("code").hidden = !kind || kind.kind !== "share" || /password=|访问码|提取码|密码/i.test(text);
 }
 
@@ -1128,6 +1138,22 @@ $("auto").addEventListener("change", () => {
     localStorage.setItem("115-auto", $("auto").checked ? "1" : "0");
   } catch (error) {
     // Not remembered; nothing else depends on it.
+  }
+});
+$("auto-single").addEventListener("change", async () => {
+  const enabled = $("auto-single").checked;
+  autoSingleSaving = true;
+  $("auto-single").disabled = true;
+  try {
+    const data = await api("api/settings", {auto_single: enabled});
+    $("auto-single").checked = !!data.auto_single;
+    say(data.auto_single ? "已开启：单文件云下载完成后自动下载到 NAS" : "已关闭：单文件云下载完成后自动下载到 NAS", true);
+  } catch (error) {
+    $("auto-single").checked = !enabled;
+    say(error.message, false);
+  } finally {
+    autoSingleSaving = false;
+    $("auto-single").disabled = false;
   }
 });
 

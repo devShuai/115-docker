@@ -28,7 +28,8 @@ ENDPOINTS = [
                 {"name": "q", "in": "query", "desc": "按名字搜索任务（不区分大小写），每页 30 个"}]},
     {"cmd": "add", "method": "POST", "path": "/api/offline", "summary": "把链接加入 115 云下载",
      "params": [{"name": "links", "in": "body", "required": True, "desc": "磁力/ed2k/HTTP/FTP，每行一个"},
-                {"name": "to_nas", "in": "body", "desc": "true 时完成后整体下到 NAS"}]},
+                {"name": "to_nas", "in": "body", "desc": "true 时完成后整体下到 NAS"},
+                {"name": "single_to_nas", "in": "body", "desc": "覆盖默认的单文件自动下到 NAS 开关"}]},
     {"cmd": "content", "method": "GET", "path": "/api/offline/content", "summary": "云下载完成后的内容",
      "params": [{"name": "hash", "in": "query", "required": True, "desc": "任务 info_hash"},
                 {"name": "sort", "in": "query", "desc": "time|name|size"}, {"name": "asc", "in": "query", "desc": "1 升序"}]},
@@ -51,6 +52,8 @@ ENDPOINTS = [
     {"cmd": "local-delete", "method": "POST", "path": "/api/local/delete", "summary": "删除 NAS 上下载好的文件",
      "params": [{"name": "ids", "in": "body", "required": True, "desc": "local 记录的 downloads[].id"}]},
     {"cmd": "watch", "method": "GET", "path": "/api/watch", "summary": "等待下到 NAS 的任务", "params": []},
+    {"cmd": "settings", "method": "POST", "path": "/api/settings", "summary": "查看或修改自动下载设置",
+     "params": [{"name": "auto_single", "in": "body", "desc": "true 时单文件云下载完成后自动下载到 NAS；省略则只读取当前设置"}]},
     {"cmd": "play", "method": "GET", "path": "/api/play", "summary": "网盘视频的播放地址：115 转码的 HLS 和原文件",
      "params": [{"name": "pc", "in": "query", "desc": "视频文件的 pick code（目录或搜索结果的 items[].pc）"},
                 {"name": "cid", "in": "query", "desc": "改为列出这个目录里的视频，大的在前"}]},
@@ -96,13 +99,15 @@ SCHEMAS = {
                                      "或 info_hash 等于 q 的任务，按添加时间从新到旧，每页 30 个"}},
     "add": {"links": {"oneOf": [STRING, {"type": "array", "items": STRING}],
                       "description": "每行一个链接或字符串数组；去重后最多 100 个，支持 magnet/ed2k/HTTP(S)/FTP"},
-            "to_nas": {"type": "boolean", "default": False, "description": "只跟踪本次成功创建的云下载任务"}},
+            "to_nas": {"type": "boolean", "default": False, "description": "只跟踪本次成功创建的云下载任务"},
+            "single_to_nas": {"type": "boolean", "description": "to_nas=false 时覆盖全局 auto_single 设置"}},
     "content": {"hash": {"type": "string", "pattern": "^[0-9A-Za-z]{8,64}$"}, "sort": SORT,
                 "asc": {"type": "string", "enum": ["0", "1"], "description": "0 降序，1 升序；默认同 sort"}},
     "download": {"path": {"type": "string", "description": "非根网盘绝对路径，文件或文件夹；不能含 .."},
                  "items": picked()},
     "share": {"url": STRING, "receive_code": CODE, "items": picked(True)},
     "transfers": {}, "watch": {},
+    "settings": {"auto_single": {"type": "boolean", "description": "是否开启单文件云下载完成后自动下载到 NAS（持久化保存在配置卷）"}},
     "local": {"limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 30}},
     "delete": {"ids": {"type": "array", "minItems": 1, "maxItems": 1150,
                        "items": {"type": "string", "pattern": "^[0-9]{1,32}$"},
@@ -131,7 +136,8 @@ LIST_FIELDS = {
     "share": "分享列表附带 {url,receive_code}，供后续下载调用",
 }
 EXAMPLES = {
-    "status": ({}, {"browser": True, "logged_in": True, "user_id": "12345", "version": "1.0.0"}, "115dl --json status"),
+    "status": ({}, {"browser": True, "logged_in": True, "user_id": "12345", "version": "1.0.0", "auto_single": True},
+               "115dl --json status"),
     "apis": ({}, {"version": "1", "endpoints": [], "errors": [], "resources": []}, "115dl --json apis"),
     "inspect": ({"text": "/电影", "sort": "time", "asc": False}, LISTING,
                 "115dl --json inspect '/电影' --sort time --desc"),
@@ -144,7 +150,7 @@ EXAMPLES = {
     "offline": ({"state": "recent"}, {"tasks": [{"hash": "a"*40, "name": "example.mkv", "state": "done",
                    "percent": 100, "ready": True}], "count": 1, "counts": {"running": 0, "failed": 0, "done": 1}},
                 "115dl --json offline"),
-    "add": ({"links": [MAGNET], "to_nas": True}, {"added": 1, "failed": [], "to_nas": True,
+    "add": ({"links": [MAGNET], "to_nas": True}, {"added": 1, "failed": [], "to_nas": True, "auto_single": False,
             "tasks": [{"hash": "a"*40, "name": "example.mkv"}]}, "115dl --json add '" + MAGNET + "' --to-nas"),
     "content": ({"hash": "a"*40, "sort": "time", "asc": "0"}, {**LISTING,
                 "task": {"hash": "a"*40, "state": "done", "percent": 100, "ready": True}},
@@ -169,6 +175,7 @@ EXAMPLES = {
                      "115dl --json local-delete 42"),
     "watch": ({}, {"tasks": [{"hash": "a"*40, "name": "example.mkv", "url": MAGNET,
                "added": 1760000000, "status": "已开始下载到 NAS", "sent": 1760000001}]}, "115dl --json watch"),
+    "settings": ({"auto_single": True}, {"auto_single": True}, "115dl --json settings --auto-single"),
     "play": ({"pc": "abc123"}, {"pc": "abc123", "name": "example.mkv", "ext": "mkv", "size": 1024, "duration": 7200,
               "width": 1920, "height": 1080, "transcoded": True,
               "variants": [{"name": "UD", "resolution": "1920x1080", "bandwidth": 7500000}],
@@ -198,6 +205,8 @@ NOTES = {
     "local-delete": "直接从 NAS 删除，不能恢复。只删下载目录里的普通文件，下载中的、符号链接和目录外的都不删；"
                     "删空的文件夹一并删掉。下载历史记录保留，local 里显示 exists=false。",
     "watch": "status 是中文状态：等待云下载完成 / 已开始下载到 NAS / 云下载失败。sent 表示已发送，不等于本地完成；数据持久化在配置卷。",
+    "settings": "修改持久化保存在配置卷 115-downloads.json；传空对象 {}（或 GET /api/settings）只返回当前配置。"
+                "开启 auto_single 后，云下载完成且结果为单文件（或仅含 1 个文件、无子目录的文件夹）时自动下到 NAS，多文件目录仍留待挑选。",
     "play": "只读，不下载。hls、file 是播放资源（需相同认证）：hls 是 115 转码的 HLS 主播单，里面是相对地址 v<n>.m3u8 → v<n>/<i>.ts；"
             "file 是原文件，支持 Range。115 把这些地址绑定在 115 浏览器的 User-Agent 上，所以都由本服务转发，地址过期时自动重取。"
             "115 还没转好码时 hls 为空、error 写原因，仍可试 file。给 cid 时返回 {cid, videos:[{pc,name,size,duration}]}。",
@@ -205,6 +214,7 @@ NOTES = {
 FIELDS = {
     "status": {"browser": "浏览器是否可用 boolean", "logged_in": "boolean 或 null，当前 115 登录状态",
                "version": "服务端版本：X.Y.Z 为正式版，edge-<提交> 为 main 的测试版，dev 为本地源码",
+               "auto_single": "单文件云下载完成后是否自动下载到 NAS boolean",
                "user_id": "登录用户 ID，可能省略"},
     "apis": {"version": "文档版本", "endpoints": "命令、方法、参数 schema、约束、示例和返回字段",
              "errors / resources / auth / limits / installation / skill_installation": "通用错误、下载资源、认证、请求限制与客户端/技能安装命令"},
@@ -221,7 +231,7 @@ FIELDS = {
                 "counts": "仅 recent：{running, failed, done} 各类任务总数",
                 "q": "仅搜索时：实际搜索的关键词"},
     "add": {"added / failed[]": "成功数 / 失败的 {url,error,hash}；200 不代表全部成功",
-            "to_nas / tasks[]": "是否自动下载到 NAS / 已加入的 {hash,name}，用于后续查询"},
+            "to_nas / auto_single / tasks[]": "是否整体自动下到 NAS / 是否按单文件模式跟踪 / 已加入的 {hash,name}，用于后续查询"},
     "content": {**LIST_FIELDS, "task": "对应的 offline 任务，字段同 GET /api/offline tasks[]"},
     "download": {"count / names": "已提交下载的项数 / 最多 20 个名称", "name / is_dir": "第一项名称 / 是否文件夹"},
     "share": {"count / names": "已提交下载项数 / 最多 20 个名称"},
@@ -237,7 +247,8 @@ FIELDS = {
     "remove": {"count / files": "删除的任务数 / 是否连同网盘文件一起删", "forgotten": "其中原本在等着下到 NAS 的任务数"},
     "local-delete": {"deleted[] / missing[]": "已删除的 / 文件本来就不在的 {id,name}",
                      "failed[]": "没删的 {id,name,error}：下载中、不在下载目录里或删除出错"},
-    "watch": {"tasks[]": "hash、name、url、added（Unix 秒）、status（中文）；sent（发起时间）与 message（说明）可能省略"},
+    "watch": {"tasks[]": "hash、name、url、added（Unix 秒）、status（中文）；mode（single 时存在）、sent（发起时间）与 message（说明）可能省略"},
+    "settings": {"auto_single": "当前单文件云下载完成后自动下载到 NAS 的开关状态 boolean"},
     "play": {"pc / name / ext / size": "pick code / 文件名 / 扩展名 / 字节", "duration / width / height": "秒 / 画面宽高（像素）",
              "transcoded": "115 是否转好了码", "variants[]": "转码的各个清晰度：name、resolution、bandwidth（bps）",
              "hls / file": "HLS 主播单 / 原文件的地址（本服务上的路径），没有时为空字符串", "error": "hls 为空的原因",
@@ -318,7 +329,7 @@ TRANSFER = object_schema({"id": STRING, "name": STRING, "state": {"type": "strin
     "error": STRING, "ended": STRING, "local_id": {"type": ["integer", "null"]}, "exists": {"type": ["boolean", "null"]}})
 RESPONSE_SCHEMAS = {
     "status": object_schema({"browser": BOOL, "logged_in": {"type": ["boolean", "null"]}, "user_id": STRING,
-                             "version": STRING}),
+                             "version": STRING, "auto_single": BOOL}),
     "apis": object_schema({"version": STRING, "auth": STRING, "limits": STRING, "installation": STRING, "skill_installation": STRING,
         "endpoints": array_schema({"type": "object"}), "errors": array_schema(object_schema({"status": INT, "desc": STRING})),
         "resources": array_schema(object_schema({"path": STRING, "summary": STRING}))}),
@@ -328,7 +339,7 @@ RESPONSE_SCHEMAS = {
                              "items": array_schema(SEARCH_ITEM)}, ["kind", "items"]),
     "offline": object_schema({"tasks": array_schema(OFFLINE_TASK), "count": INT,
                               "counts": object_schema({"running": INT, "failed": INT, "done": INT}), "q": STRING}),
-    "add": object_schema({"added": INT, "to_nas": BOOL, "failed": array_schema(object_schema({
+    "add": object_schema({"added": INT, "to_nas": BOOL, "auto_single": BOOL, "failed": array_schema(object_schema({
         "url": STRING, "error": STRING, "hash": STRING})), "tasks": array_schema(object_schema({"hash": STRING, "name": STRING}))}),
     "download": object_schema({"count": INT, "names": array_schema(STRING), "name": STRING, "is_dir": BOOL}),
     "share": object_schema({"count": INT, "names": array_schema(STRING)}),
@@ -344,7 +355,8 @@ RESPONSE_SCHEMAS = {
         "missing": array_schema(object_schema({"id": INT, "name": STRING})),
         "failed": array_schema(object_schema({"id": INT, "name": STRING, "error": STRING}))}),
     "watch": object_schema({"tasks": array_schema(object_schema({"hash": STRING, "name": STRING,
-        "url": STRING, "added": INT, "status": STRING, "sent": INT, "message": STRING}))}),
+        "url": STRING, "added": INT, "status": STRING, "mode": STRING, "sent": INT, "message": STRING}))}),
+    "settings": object_schema({"auto_single": BOOL}, ["auto_single"]),
     "play": {"oneOf": [
         object_schema({"pc": STRING, "name": STRING, "ext": STRING, "size": INT, "duration": INT, "width": INT, "height": INT,
                        "transcoded": BOOL, "variants": array_schema(object_schema({"name": STRING, "resolution": STRING,

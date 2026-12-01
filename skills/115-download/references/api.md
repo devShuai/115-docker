@@ -87,7 +87,8 @@ CLI：`python3 "$SKILL_DIR/scripts/115dl.py" --no-input --json status`
   "browser": true,
   "logged_in": true,
   "user_id": "12345",
-  "version": "1.0.0"
+  "version": "1.0.0",
+  "auto_single": true
 }
 ```
 
@@ -96,6 +97,8 @@ CLI：`python3 "$SKILL_DIR/scripts/115dl.py" --no-input --json status`
 - logged_in：boolean 或 null，当前 115 登录状态
 
 - version：服务端版本：X.Y.Z 为正式版，edge-<提交> 为 main 的测试版，dev 为本地源码
+
+- auto_single：单文件云下载完成后是否自动下载到 NAS boolean
 
 - user_id：登录用户 ID，可能省略
 
@@ -393,6 +396,8 @@ CLI：`python3 "$SKILL_DIR/scripts/115dl.py" --no-input --json add 'magnet:?xt=u
 
 - to_nas (body, 可选)：true 时完成后整体下到 NAS；{"type": "boolean", "default": false, "description": "只跟踪本次成功创建的云下载任务"}
 
+- single_to_nas (body, 可选)：覆盖默认的单文件自动下到 NAS 开关；{"type": "boolean", "description": "to_nas=false 时覆盖全局 auto_single 设置"}
+
 请求：`POST /api/offline`
 
 ```json
@@ -411,6 +416,7 @@ CLI：`python3 "$SKILL_DIR/scripts/115dl.py" --no-input --json add 'magnet:?xt=u
   "added": 1,
   "failed": [],
   "to_nas": true,
+  "auto_single": false,
   "tasks": [
     {
       "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -422,7 +428,7 @@ CLI：`python3 "$SKILL_DIR/scripts/115dl.py" --no-input --json add 'magnet:?xt=u
 
 - added / failed[]：成功数 / 失败的 {url,error,hash}；200 不代表全部成功
 
-- to_nas / tasks[]：是否自动下载到 NAS / 已加入的 {hash,name}，用于后续查询
+- to_nas / auto_single / tasks[]：是否整体自动下到 NAS / 是否按单文件模式跟踪 / 已加入的 {hash,name}，用于后续查询
 
 ## GET /api/offline/content — 云下载完成后的内容
 
@@ -807,7 +813,35 @@ CLI：`python3 "$SKILL_DIR/scripts/115dl.py" --no-input --json watch`
 }
 ```
 
-- tasks[]：hash、name、url、added（Unix 秒）、status（中文）；sent（发起时间）与 message（说明）可能省略
+- tasks[]：hash、name、url、added（Unix 秒）、status（中文）；mode（single 时存在）、sent（发起时间）与 message（说明）可能省略
+
+## POST /api/settings — 查看或修改自动下载设置
+
+修改持久化保存在配置卷 115-downloads.json；传空对象 {}（或 GET /api/settings）只返回当前配置。开启 auto_single 后，云下载完成且结果为单文件（或仅含 1 个文件、无子目录的文件夹）时自动下到 NAS，多文件目录仍留待挑选。
+
+CLI：`python3 "$SKILL_DIR/scripts/115dl.py" --no-input --json settings --auto-single`
+
+参数：
+
+- auto_single (body, 可选)：true 时单文件云下载完成后自动下载到 NAS；省略则只读取当前设置；{"type": "boolean", "description": "是否开启单文件云下载完成后自动下载到 NAS（持久化保存在配置卷）"}
+
+请求：`POST /api/settings`
+
+```json
+{
+  "auto_single": true
+}
+```
+
+200 返回示例（示意数据）：
+
+```json
+{
+  "auto_single": true
+}
+```
+
+- auto_single：当前单文件云下载完成后自动下载到 NAS 的开关状态 boolean
 
 ## GET /api/play — 网盘视频的播放地址：115 转码的 HLS 和原文件
 

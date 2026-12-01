@@ -5,51 +5,111 @@ The item formats mirror 115's own web code: the drive dialog
 """
 from datetime import datetime, timedelta, timezone
 import re
-from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit, urlunsplit
 
 MAX_LINKS = 100
 CHINA = timezone(timedelta(hours=8))
-_OFFLINE = re.compile(r"(?:(?:https?|ftp)://[^\s/]+\S*|magnet:\?\S*xt=urn:btih:[0-9A-Za-z]{32,40}\S*|ed2k://\|file\|\S+)",
-                      re.IGNORECASE)
+_OFFLINE = re.compile(
+    r"(?:(?:https?|ftp)://[^\s/]+\S*"
+    r"|magnet:\?\S*xt=urn:btih:[0-9A-Za-z]{32,40}\S*"
+    r"|ed2k://\|file\|[^|\s]+\|\d+\|[0-9A-Fa-f]{32}\|\S*)",
+    re.IGNORECASE,
+)
 _SHARE_URL = re.compile(r"https?://(?:[\w-]+\.)?(?:115|115cdn|anxia)\.com/s/([A-Za-z0-9]{4,32})(\?[^\s#]*)?",
                         re.IGNORECASE)
 _RECEIVE_TEXT = re.compile(r"(?:访问码|提取码|密码|password)[:：=\s]*([A-Za-z0-9]{4})", re.IGNORECASE)
 _RECEIVE_CODE = re.compile(r"[A-Za-z0-9]{4}")
 _SECOND_LINK = re.compile(r"\s+(?:https?://|ftp://|magnet:\?|ed2k://)", re.IGNORECASE)
+_SECOND_P2P = re.compile(r"\s+(?:magnet:\?|ed2k://)", re.IGNORECASE)
+_PCT_TOKEN = re.compile(r"(%[0-9A-Fa-f]{2})")
+_ZERO_WIDTH = "\u200b\u200c\u200d\u200e\u200f\ufeff"
+_MAGNET_KEY = r"(?:xt|dn|tr|xl|as|xs|kt|mt|ws|so|x\.[A-Za-z0-9_-]+)(?:\.\d+)?"
+_MAGNET_SPLIT = re.compile(rf"&(?={_MAGNET_KEY}=)", re.IGNORECASE)
+_MAGNET_DN_MASK = re.compile(
+    rf"([?&]dn(?:\.\d+)?=).*?(?=&{_MAGNET_KEY}=|\s+(?:magnet:\?|ed2k://)|\s+(?:https?|ftp)://\S+$|$)",
+    re.IGNORECASE,
+)
+_ED2K_PARTS = re.compile(
+    r"^ed2k://\|file\|(.+?)\|(\d+)\|([0-9A-Fa-f]{32})\|"
+    r"((?:(?:h=[0-9A-Za-z]{32}|s=[^\s|]+|p=[0-9A-Fa-f:.]+)\|)*)(/?)(.*)$",
+    re.IGNORECASE,
+)
 
 
-def _quote_keep(text: str, safe: str) -> str:
-    """Percent-encode spaces and special characters, leaving an existing %XX sequence as itself."""
-    return quote(unquote(text), safe=safe)
+def _quote_preserving_pct(text: str, safe: str = "") -> str:
+    """Percent-encode spaces and special characters without decoding or double-encoding %XX."""
+    parts = _PCT_TOKEN.split(text)
+    for idx in range(0, len(parts), 2):
+        if parts[idx]:
+            parts[idx] = quote(parts[idx], safe=safe)
+    return "".join(parts)
+
+
+def _has_multiple_links(line: str) -> bool:
+    """Check whether a line carries more than one link, ignoring URL-like tags inside filenames."""
+    if _SECOND_P2P.search(line):
+        return True
+    probe = line
+    lower = line.lower()
+    if lower.startswith("magnet:?"):
+        probe = _MAGNET_DN_MASK.sub(r"\1_", line)
+    elif lower.startswith("ed2k://"):
+        match = _ED2K_PARTS.match(line)
+        if match:
+            probe = f"ed2k://|file|_|{match.group(2)}|{match.group(3)}|/{match.group(6)}"
+    return bool(_SECOND_LINK.search(probe))
 
 
 def _escape_http(url: str) -> str:
     parts = urlsplit(url)
     if not parts.netloc:
         return url
-    return urlunsplit((parts.scheme, parts.netloc, _quote_keep(parts.path, "/"),
-                       _quote_keep(parts.query, "=&+"), _quote_keep(parts.fragment, "")))
+    return urlunsplit((parts.scheme.lower(), parts.netloc,
+                       _quote_preserving_pct(parts.path, "/"),
+                       _quote_preserving_pct(parts.query, "=&+"),
+                       _quote_preserving_pct(parts.fragment, "")))
 
 
 def _escape_ed2k(url: str) -> str:
-    prefix, _, body = url.partition("://")
+    match = _ED2K_PARTS.match(url)
+    if match:
+        name, size, md4, opts, _slash, tail = match.groups()
+        # Strip accidental comment/trailing slashes glued after '|/' while keeping scheme checks intact.
+        if tail and _SECOND_LINK.search(" " + tail.lstrip()):
+            return url
+        encoded_name = _quote_preserving_pct(name.strip(), "")
+        return f"ed2k://|file|{encoded_name}|{size}|{md4}|{opts}/"
+    prefix, sep, body = url.partition("://")
+    if not sep:
+        return url
     parts = body.split("|")
-    # ed2k://|file|name|size|hash|...
     if len(parts) >= 4 and parts[1].lower() == "file":
-        parts[2] = _quote_keep(parts[2], "")
-    return prefix + "://" + "|".join(parts)
-
-
-def _quote_magnet(text: str, safe: str, encoding=None, errors=None) -> str:
-    return quote(text, safe=":/?&=+")
+        parts[2] = _quote_preserving_pct(parts[2], "")
+    return prefix.lower() + "://" + "|".join(parts)
 
 
 def _escape_magnet(url: str) -> str:
     head, sep, query = url.partition("?")
     if not sep:
         return url
-    pairs = parse_qsl(query, keep_blank_values=True)
-    return head + "?" + urlencode(pairs, quote_via=_quote_magnet, safe=":/?&=+")
+    segments = []
+    for raw in _MAGNET_SPLIT.split(query):
+        if not raw:
+            continue
+        key, eq, val = raw.partition("=")
+        if not eq:
+            segments.append(_quote_preserving_pct(raw, ""))
+            continue
+        key_clean = key.strip()
+        key_lower = key_clean.lower()
+        if key_lower == "xt" or key_lower.startswith("xt."):
+            encoded = _quote_preserving_pct(val.strip(), ":")
+        elif key_lower in ("tr", "ws", "as", "xs") or key_lower.startswith(("tr.", "ws.", "as.", "xs.")):
+            encoded = _quote_preserving_pct(val.strip(), ":/?=@+")
+        else:
+            encoded = _quote_preserving_pct(val, "+")
+        segments.append(f"{key_clean}={encoded}")
+    return "magnet:?" + "&".join(segments)
 
 
 def escape_offline_link(line: str) -> str:
@@ -57,6 +117,7 @@ def escape_offline_link(line: str) -> str:
 
     The scheme separators stay. A link that is already percent-encoded is not encoded again.
     """
+    line = line.strip().strip(_ZERO_WIDTH).strip()
     lower = line.lower()
     if lower.startswith("ed2k://"):
         return _escape_ed2k(line)
@@ -71,10 +132,10 @@ def offline_links(text):
     """One link per line; 115 offline download accepts these schemes."""
     links = []
     for line in (text or "").splitlines():
-        line = line.strip()
+        line = line.strip().strip(_ZERO_WIDTH).strip()
         if not line:
             continue
-        if _SECOND_LINK.search(line):
+        if _has_multiple_links(line):
             raise ValueError("无法识别的链接（每行一个磁力、ed2k、HTTP 或 FTP 链接）：" + line[:80])
         line = escape_offline_link(line)
         if not _OFFLINE.fullmatch(line):

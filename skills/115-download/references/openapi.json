@@ -31,7 +31,7 @@
         "description": "logged_in=false 需在桌面登录；null 表示暂时无法判断，不等于已退出。",
         "responses": {
           "200": {
-            "description": "browser: 浏览器是否可用 boolean; logged_in: boolean 或 null，当前 115 登录状态; version: 服务端版本：X.Y.Z 为正式版，edge-<提交> 为 main 的测试版，dev 为本地源码; user_id: 登录用户 ID，可能省略",
+            "description": "browser: 浏览器是否可用 boolean; logged_in: boolean 或 null，当前 115 登录状态; version: 服务端版本：X.Y.Z 为正式版，edge-<提交> 为 main 的测试版，dev 为本地源码; auto_single: 单文件云下载完成后是否自动下载到 NAS boolean; user_id: 登录用户 ID，可能省略",
             "content": {
               "application/json": {
                 "schema": {
@@ -51,6 +51,9 @@
                     },
                     "version": {
                       "type": "string"
+                    },
+                    "auto_single": {
+                      "type": "boolean"
                     }
                   }
                 },
@@ -58,7 +61,8 @@
                   "browser": true,
                   "logged_in": true,
                   "user_id": "12345",
-                  "version": "1.0.0"
+                  "version": "1.0.0",
+                  "auto_single": true
                 }
               }
             }
@@ -2464,7 +2468,7 @@
         "description": "HTTP 200 仍需检查 failed；可能部分成功。重复提交可能创建重复任务，网络超时后先查询 offline，再决定是否重试。",
         "responses": {
           "200": {
-            "description": "added / failed[]: 成功数 / 失败的 {url,error,hash}；200 不代表全部成功; to_nas / tasks[]: 是否自动下载到 NAS / 已加入的 {hash,name}，用于后续查询",
+            "description": "added / failed[]: 成功数 / 失败的 {url,error,hash}；200 不代表全部成功; to_nas / auto_single / tasks[]: 是否整体自动下到 NAS / 是否按单文件模式跟踪 / 已加入的 {hash,name}，用于后续查询",
             "content": {
               "application/json": {
                 "schema": {
@@ -2474,6 +2478,9 @@
                       "type": "integer"
                     },
                     "to_nas": {
+                      "type": "boolean"
+                    },
+                    "auto_single": {
                       "type": "boolean"
                     },
                     "failed": {
@@ -2513,6 +2520,7 @@
                   "added": 1,
                   "failed": [],
                   "to_nas": true,
+                  "auto_single": false,
                   "tasks": [
                     {
                       "hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -2780,6 +2788,10 @@
                     "type": "boolean",
                     "default": false,
                     "description": "只跟踪本次成功创建的云下载任务"
+                  },
+                  "single_to_nas": {
+                    "type": "boolean",
+                    "description": "to_nas=false 时覆盖全局 auto_single 设置"
                   }
                 },
                 "required": [
@@ -5637,7 +5649,7 @@
         "description": "status 是中文状态：等待云下载完成 / 已开始下载到 NAS / 云下载失败。sent 表示已发送，不等于本地完成；数据持久化在配置卷。",
         "responses": {
           "200": {
-            "description": "tasks[]: hash、name、url、added（Unix 秒）、status（中文）；sent（发起时间）与 message（说明）可能省略",
+            "description": "tasks[]: hash、name、url、added（Unix 秒）、status（中文）；mode（single 时存在）、sent（发起时间）与 message（说明）可能省略",
             "content": {
               "application/json": {
                 "schema": {
@@ -5661,6 +5673,9 @@
                             "type": "integer"
                           },
                           "status": {
+                            "type": "string"
+                          },
+                          "mode": {
                             "type": "string"
                           },
                           "sent": {
@@ -5917,6 +5932,286 @@
                 "example": {
                   "error": "浏览器未启动或不可用"
                 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/settings": {
+      "post": {
+        "operationId": "settings",
+        "summary": "查看或修改自动下载设置",
+        "description": "修改持久化保存在配置卷 115-downloads.json；传空对象 {}（或 GET /api/settings）只返回当前配置。开启 auto_single 后，云下载完成且结果为单文件（或仅含 1 个文件、无子目录的文件夹）时自动下到 NAS，多文件目录仍留待挑选。",
+        "responses": {
+          "200": {
+            "description": "auto_single: 当前单文件云下载完成后自动下载到 NAS 的开关状态 boolean",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "auto_single": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "auto_single"
+                  ]
+                },
+                "example": {
+                  "auto_single": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数无效、无效 JSON、路径/任务不存在或云下载未就绪",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "参数无效、无效 JSON、路径/任务不存在或云下载未就绪"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要 HTTP Basic 认证或凭据错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "需要 HTTP Basic 认证或凭据错误"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "POST 的 Origin 与 Host 不匹配",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "POST 的 Origin 与 Host 不匹配"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "不存在的接口",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "不存在的接口"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "JSON 请求体超过 64 KiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "JSON 请求体超过 64 KiB"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "POST Content-Type 必须为 application/json",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "POST Content-Type 必须为 application/json"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "同一来源 10 次认证失败后等待 10 分钟",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "同一来源 10 次认证失败后等待 10 分钟"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "115 未登录或需要安全验证，在远程桌面完成后再调用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "115 未登录或需要安全验证，在远程桌面完成后再调用"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "内部错误",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "内部错误"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "115 上游接口或浏览器调用失败",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "115 上游接口或浏览器调用失败"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "浏览器未启动或不可用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "string"
+                    }
+                  }
+                },
+                "example": {
+                  "error": "浏览器未启动或不可用"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "auto_single": {
+                    "type": "boolean",
+                    "description": "是否开启单文件云下载完成后自动下载到 NAS（持久化保存在配置卷）"
+                  }
+                }
+              },
+              "example": {
+                "auto_single": true
               }
             }
           }
