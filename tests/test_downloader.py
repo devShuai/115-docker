@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
@@ -1383,6 +1384,16 @@ class Upstream115(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+class KeepAliveUpstream(Upstream115):
+    """The same CDN, speaking HTTP/1.1 keep-alive like 115's does; counts the connections it was opened with."""
+    protocol_version = "HTTP/1.1"
+    connections = 0
+
+    def setup(self):
+        type(self).connections += 1
+        super().setup()
+
+
 class VideoCloud:
     """The parts of Cloud115 playback uses: the browser UA, files/video (the master playlist is read in the page,
     with cookies) and a folder's videos."""
@@ -1493,6 +1504,74 @@ class PlayTests(unittest.TestCase):
         status, _, body = self.get("/api/play?cid=77")
         self.assertEqual((status, json.loads(body)["videos"][0]["pc"]), (200, "pcbig"))
         self.assertEqual(self.get("/api/play?cid=x")[0], 400)
+
+    def test_one_resolve_for_requests_at_the_same_time(self):
+        started, release, original = threading.Event(), threading.Event(), self.cloud.video
+
+        def slow(pc):
+            started.set()
+            release.wait(5)
+            return original(pc)
+        self.cloud.video = slow
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(self.player.info("pc1"))) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        started.wait(5)
+        time.sleep(0.2)
+        release.set()
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual(len(results), 4)
+        self.assertEqual(self.cloud.calls, [("video", "pc1")])                   # the 115 Browser ran one script
+
+    def test_playback_keeps_its_urls_past_the_info_ttl(self):
+        now = [1000.0]
+        self.player = play.Player(self.cloud, clock=lambda: now[0])
+        self.player.variant("pc1", 0)
+        now[0] += play.TTL + 60
+        self.assertEqual(b"".join(self.player.segment("pc1", 0, 1).chunks()), b"0123456789")
+        self.assertEqual(b"".join(self.player.file("pc1", "bytes=0-6").chunks()), b"MKVDATA")
+        self.assertEqual(self.cloud.calls, [("video", "pc1")])                   # no re-resolve mid-playback
+        self.player.info("pc1")
+        self.assertEqual(len(self.cloud.calls), 2)                               # opening it again reads fresh info
+
+    def test_upstream_connections_are_reused(self):
+        KeepAliveUpstream.connections = 0
+        cdn = ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveUpstream)
+        threading.Thread(target=cdn.serve_forever, daemon=True).start()
+        self.addCleanup(cdn.server_close)
+        self.addCleanup(cdn.shutdown)
+        player = play.Player(VideoCloud(f"http://127.0.0.1:{cdn.server_address[1]}"))
+        player.variant("pc1", 0)
+        for rng, body in (("bytes=0-3", b"0123"), ("bytes=4-9", b"456789"), (None, b"0123456789")):
+            self.assertEqual(b"".join(player.segment("pc1", 0, 1, rng).chunks()), body)
+        self.assertEqual(b"".join(player.file("pc1", "bytes=0-6").chunks()), b"MKVDATA")
+        self.assertEqual(KeepAliveUpstream.connections, 1)
+        dropped = player.segment("pc1", 0, 1)                                    # a seek: dropped half-way
+        dropped.close()
+        self.assertEqual(b"".join(player.segment("pc1", 0, 1, "bytes=0-1").chunks()), b"01")
+        self.assertEqual(KeepAliveUpstream.connections, 2)
+
+    def test_api_keeps_the_connection_open(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)
+        self.addCleanup(connection.close)
+        headers = {"Authorization": "Basic " + base64.b64encode(b"115:Check123").decode()}
+        for path in ("/api/play/pc1/master.m3u8", "/api/play/pc1/v0.m3u8", "/api/play/pc1/v0/1.ts", "/api/play?pc=pc1"):
+            connection.request("GET", path, headers=headers)
+            response = connection.getresponse()
+            response.read()
+            self.assertEqual((response.status, response.will_close), (200, False))
+        first = connection.sock
+        connection.request("GET", "/api/play/pc1/v0/1.ts", headers={**headers, "Range": "bytes=0-1"})
+        response = connection.getresponse()
+        self.assertEqual((response.status, response.read(), connection.sock), (206, b"01", first))
+        # A POST refused before its body is read: the leftover body must not be taken for the next request.
+        connection.request("POST", "/api/offline", body=b'{"links": "magnet:?xt=urn:btih:x"}',
+                           headers={**headers, "Content-Type": "text/plain"})
+        response = connection.getresponse()
+        response.read()
+        self.assertEqual((response.status, response.will_close), (415, True))
 
 
 if __name__ == "__main__":

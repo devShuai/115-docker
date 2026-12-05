@@ -4,19 +4,27 @@
 the video, so every upstream request here sends the 115 Browser's own UA. Playlists are rewritten to paths relative
 to /api/play/<pc>/ (v0.m3u8, v0/12.ts …): the signed upstream URLs stay on this server, and a proxy in front of it
 can pass the playlists through as they are.
+
+Upstream connections to 115's CDN are kept alive and reused (a TLS handshake per segment or seek is the slowest part
+of starting and seeking). Resolving a video runs a script in the 115 Browser, so it happens once per video at a time;
+segments and the original file keep using the signed URLs they have until 115 refuses one (403/404/410), instead of
+re-resolving on a timer in the middle of playback.
 """
+import http.client
+import itertools
 import re
+import ssl
 import threading
 import time
-import urllib.error
-import urllib.request
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
-TTL = 20 * 60                  # resolved upstream URLs are reused this long; 115 signs them, so a 403 resolves again
+TTL = 20 * 60                  # video info and the master playlist are re-read after this long
 CHUNK = 256 * 1024
 TIMEOUT = 30
 MAX_PLAYLIST = 4 * 1024 * 1024
 MAX_ENTRIES = 64
+MAX_REDIRECTS = 5
+IDLE_PER_HOST = 8
 REFERER = "https://115.com/"
 PLAYLIST_TYPE = "application/vnd.apple.mpegurl"
 PASS_HEADERS = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Last-Modified", "ETag")
@@ -88,6 +96,119 @@ def variant_views(master):
     return views
 
 
+class Pooled:
+    """A response from Pool: back into the pool once read to the end, closed if dropped half-way (a seek)."""
+
+    def __init__(self, pool, key, conn, response):
+        self.pool, self.key, self.conn, self.response = pool, key, conn, response
+        self.status, self.headers = response.status, response.headers
+
+    def _complete(self):
+        # Older http.client leaves a response open after read1() has taken the last byte (length down to 0).
+        return self.response.isclosed() or self.response.length == 0
+
+    def _done(self):
+        if self.conn is not None and self._complete():
+            self.response.close()
+            self.pool.release(self.key, self.conn, self.response)
+            self.conn = None
+
+    def read(self, amount=None):
+        data = self.response.read(amount)
+        self._done()
+        return data
+
+    def read1(self, amount=-1):
+        data = self.response.read1(amount)
+        self._done()
+        return data
+
+    def close(self):
+        if self.conn is None:
+            return
+        conn, self.conn = self.conn, None
+        if self._complete():
+            self.response.close()
+            self.pool.release(self.key, conn, self.response)
+        else:
+            self.response.close()
+            conn.close()
+
+
+class Pool:
+    """Keep-alive HTTP/1.1 connections to 115, a few idle ones per host."""
+
+    def __init__(self, timeout=TIMEOUT, idle_per_host=IDLE_PER_HOST):
+        self.timeout, self.idle_per_host = timeout, idle_per_host
+        self.lock = threading.Lock()
+        self.idle = {}
+        self.context = ssl.create_default_context()
+
+    def _connect(self, key):
+        scheme, host, port = key
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=self.timeout, context=self.context)
+        return http.client.HTTPConnection(host, port, timeout=self.timeout)
+
+    def _take(self, key):
+        with self.lock:
+            idle = self.idle.get(key) or []
+            while idle:
+                conn = idle.pop()
+                if conn.sock is not None:
+                    return conn, True
+        return self._connect(key), False
+
+    def release(self, key, conn, response):
+        if response.will_close or conn.sock is None:
+            conn.close()
+            return
+        with self.lock:
+            idle = self.idle.setdefault(key, [])
+            if len(idle) < self.idle_per_host:
+                idle.append(conn)
+                return
+        conn.close()
+
+    def _send(self, key, target, headers):
+        conn, reused = self._take(key)
+        try:
+            conn.request("GET", target, headers=headers)
+            return conn, conn.getresponse()
+        except (OSError, http.client.HTTPException):
+            conn.close()
+            if not reused:
+                raise
+        conn = self._connect(key)          # 115 had closed the idle connection: one try on a new one
+        try:
+            conn.request("GET", target, headers=headers)
+            return conn, conn.getresponse()
+        except (OSError, http.client.HTTPException):
+            conn.close()
+            raise
+
+    def open(self, url, headers):
+        for _ in range(MAX_REDIRECTS + 1):
+            parts = urlsplit(url)
+            scheme = parts.scheme.lower()
+            if scheme not in ("http", "https") or not parts.hostname:
+                raise OSError(f"invalid URL scheme or host: {scheme or '-'}")
+            key = (scheme, parts.hostname, parts.port or (443 if scheme == "https" else 80))
+            conn, response = self._send(key, (parts.path or "/") + ("?" + parts.query if parts.query else ""), headers)
+            location = response.getheader("Location")
+            if response.status in (301, 302, 303, 307, 308) and location:
+                response.read(64 * 1024)
+                if response.isclosed():
+                    self.release(key, conn, response)
+                else:
+                    response.close()
+                    conn.close()
+                url = urljoin(url, location)
+                continue
+            return Pooled(self, key, conn, response)
+        raise OSError("too many redirects")
+
+
 class Upstream:
     """An open upstream response: its status, the headers worth passing on, and the body in chunks."""
 
@@ -98,9 +219,12 @@ class Upstream:
             self.headers["Content-Type"] = content_type
 
     def chunks(self):
+        # read1 hands on whatever has arrived (up to CHUNK) instead of waiting for a full chunk: the player gets the
+        # first bytes of a segment sooner, and a slow upstream doesn't arrive in bursts.
+        read = getattr(self.response, "read1", None) or self.response.read
         try:
             while True:
-                chunk = self.response.read(CHUNK)
+                chunk = read(CHUNK)
                 if not chunk:
                     break
                 yield chunk
@@ -112,11 +236,14 @@ class Upstream:
 
 
 class Player:
-    def __init__(self, cloud, open_url=None, clock=time.monotonic):
+    def __init__(self, cloud, pool=None, clock=time.monotonic):
         self.cloud, self.clock = cloud, clock
-        self.open_url = open_url or urllib.request.urlopen
+        self.pool = pool or Pool()
         self.lock = threading.Lock()
-        self.entries = {}  # pc -> {at, info, master, variants: [url], media (text when 115 gave a media playlist), lists}
+        # pc -> {at, serial, info, master, variants: [url], media (text when 115 gave a media playlist), lists}
+        self.entries = {}
+        self.resolving = {}            # pc -> lock held while that video is being resolved
+        self.serials = itertools.count(1)
         self.agent = None
 
     def _agent(self):
@@ -124,24 +251,39 @@ class Player:
             self.agent = self.cloud.user_agent()
         return self.agent
 
-    def _entry(self, pc, fresh=False):
+    def _entry(self, pc, fresh=False, max_age=TTL):
+        """The resolved video. fresh: resolve again (115 refused a URL). max_age=None: any age will do (segments and
+        the original file use their signed URLs until 115 refuses one). Requests that need a resolve at the same time
+        share one: the 115 Browser runs one script at a time, so each extra resolve would add a full round trip."""
         with self.lock:
             entry = self.entries.get(pc)
-            if entry is not None and not fresh and self.clock() - entry["at"] < TTL:
+            if entry is not None and not fresh and (max_age is None or self.clock() - entry["at"] < max_age):
                 return entry
-        info = self.cloud.video(pc)
-        text, base, variants = info.get("master") or "", info.get("master_url") or "", []
-        entry = {"at": self.clock(), "info": info, "variants": variants, "media": None, "lists": {}}
-        if "#EXTINF" in text:
-            # A media playlist straight away: keep the text (it was read with the login cookies) as variant 0.
-            entry["media"] = text
-            entry["master"] = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=0\nv0.m3u8\n"
-        else:
-            entry["master"] = rewrite_master(text, base, variants) if text.startswith("#EXTM3U") else ""
-        with self.lock:
-            if len(self.entries) >= MAX_ENTRIES and pc not in self.entries:
-                self.entries.pop(min(self.entries, key=lambda key: self.entries[key]["at"]))
-            self.entries[pc] = entry
+            seen = entry["serial"] if entry is not None else None
+            gate = self.resolving.setdefault(pc, threading.Lock())
+        with gate:
+            with self.lock:
+                entry = self.entries.get(pc)
+                if entry is not None and entry["serial"] != seen:
+                    return entry               # resolved by another request while this one waited
+            info = self.cloud.video(pc)
+            text, base, variants = info.get("master") or "", info.get("master_url") or "", []
+            entry = {"at": self.clock(), "serial": next(self.serials), "info": info, "variants": variants,
+                     "media": None, "lists": {}}
+            if "#EXTINF" in text:
+                # A media playlist straight away: keep the text (it was read with the login cookies) as variant 0.
+                entry["media"] = text
+                entry["master"] = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=0\nv0.m3u8\n"
+            else:
+                entry["master"] = rewrite_master(text, base, variants) if text.startswith("#EXTM3U") else ""
+            with self.lock:
+                if len(self.entries) >= MAX_ENTRIES and pc not in self.entries:
+                    oldest = min(self.entries, key=lambda key: self.entries[key]["at"])
+                    self.entries.pop(oldest)
+                    stale = self.resolving.get(oldest)
+                    if stale is not None and not stale.locked():
+                        self.resolving.pop(oldest, None)
+                self.entries[pc] = entry
         return entry
 
     def _open(self, url, range_header=None, content_type=""):
@@ -149,12 +291,10 @@ class Player:
         if range_header:
             headers["Range"] = range_header
         try:
-            response = self.open_url(urllib.request.Request(url, headers=headers), timeout=TIMEOUT)
-            return Upstream(response, response.status, content_type)
-        except urllib.error.HTTPError as error:
-            return Upstream(error, error.code)
-        except OSError as error:
+            response = self.pool.open(url, headers)
+        except (OSError, http.client.HTTPException) as error:
             raise RuntimeError(f"连不上 115：{error}") from error
+        return Upstream(response, response.status, content_type if response.status < 300 else "")
 
     def info(self, pc):
         entry = self._entry(pc)
@@ -175,7 +315,7 @@ class Player:
 
     def variant(self, pc, index):
         for retry in (False, True):
-            entry = self._entry(pc, fresh=retry)
+            entry = self._entry(pc, fresh=retry, max_age=None)
             if entry["media"] is not None and index == 0:
                 text, base = entry["media"], entry["info"].get("master_url") or ""
             elif index < len(entry["variants"]):
@@ -201,9 +341,10 @@ class Player:
         raise RuntimeError("115 的播放地址过期了，重新取也没成")
 
     def _uris(self, pc, index, fresh):
-        entry = self._entry(pc, fresh=fresh)
+        entry = self._entry(pc, fresh=fresh, max_age=None)
         if index not in entry["lists"]:
             self.variant(pc, index)
+            entry = self._entry(pc, max_age=None)      # variant() may have resolved the video again
         return entry["lists"].get(index) or []
 
     def segment(self, pc, index, number, range_header=None):
@@ -220,7 +361,7 @@ class Player:
 
     def file(self, pc, range_header=None):
         for retry in (False, True):
-            info = self._entry(pc, fresh=retry)["info"]
+            info = self._entry(pc, fresh=retry, max_age=None)["info"]
             if not info.get("origin"):
                 raise Missing("115 没有给出这个视频的原文件地址")
             upstream = self._open(info["origin"], range_header, MEDIA_TYPES.get(extension(info.get("name") or ""), ""))

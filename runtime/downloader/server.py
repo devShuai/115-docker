@@ -589,6 +589,10 @@ def handler_for(app):
     class Handler(BaseHTTPRequestHandler):
         server_version = "115-download-api"
         sys_version = ""
+        # Keep-alive: a player (or PMC's connection pool) fetches segment after segment over one connection instead of
+        # opening a new one each time. Every response has a Content-Length, or closes the connection when it can't.
+        protocol_version = "HTTP/1.1"
+        timeout = 300                  # idle keep-alive connections (and stalled sends) give up after this long
 
         def log_message(self, format, *args):
             pass
@@ -599,6 +603,8 @@ def handler_for(app):
             for name, value in {**HEADERS, **(extra or {}), "Content-Type": content_type}.items():
                 self.send_header(name, value)
             self.send_header("Content-Length", str(len(data)))
+            if self.close_connection and self.request_version == "HTTP/1.1":
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
 
@@ -642,12 +648,16 @@ def handler_for(app):
             self.send_response(result.status)
             for name, value in {**HEADERS, **result.headers}.items():
                 self.send_header(name, value)
+            if "Content-Length" not in result.headers:
+                self.close_connection = True       # the body ends where the connection does
+                self.send_header("Connection", "close")
             self.end_headers()
             try:
                 for chunk in result.chunks():
                     self.wfile.write(chunk)
-            except (BrokenPipeError, ConnectionResetError):
-                pass  # The player seeked or closed; chunks() closes the upstream response.
+            except OSError:
+                # The player seeked or closed (or stopped reading for too long); chunks() closes the upstream response.
+                self.close_connection = True
 
         def do_GET(self):
             if not self.authorized():
@@ -670,6 +680,9 @@ def handler_for(app):
             self.dispatch(lambda: app.get(url.path, parse_qs(url.query)))
 
         def do_POST(self):
+            # Until the body has been read, the rest of it would be taken for the next request on this connection.
+            keep_alive = not self.close_connection
+            self.close_connection = True
             if not self.authorized():
                 return
             # A browser can attach cached Basic credentials to cross-site form posts.
@@ -695,6 +708,7 @@ def handler_for(app):
             except ValueError:
                 self.send(HTTPStatus.BAD_REQUEST, {"error": "无效的 JSON"})
                 return
+            self.close_connection = not keep_alive or bool(self.headers.get("Transfer-Encoding"))
             self.dispatch(lambda: app.post(urlsplit(self.path).path, body))
 
     return Handler
