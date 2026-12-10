@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -480,6 +481,124 @@ class ClientTests(unittest.TestCase):
         self.assertIn("CreateDownloadTask(encodeURIComponent(JSON.stringify(payload)))", client.DOWNLOAD)
         self.assertIn("/web/lixian/?ct=lixian&ac=", client.ADD_OFFLINE)
         self.assertNotIn("AddRegisterCallBack", client.TRANSFERS, "reading the list must not take over its callbacks")
+
+    def test_tab_matches_115life_storage_routes_and_drops_stale_targets(self):
+        chat_tab = {"id": "chat", "type": "page", "url": "https://yun.115.com/chat", "webSocketDebuggerUrl": "ws://chat"}
+        share_tab = {"id": "sh", "type": "page", "url": "https://115.com/s/swabc123", "webSocketDebuggerUrl": "ws://sh"}
+        root_tab = {"id": "root", "type": "page", "url": "https://115.com/", "webSocketDebuggerUrl": "ws://root"}
+        storage_tab = {"id": "st", "type": "page", "url": "https://115.com/storage/allfiles?cid=999", "webSocketDebuggerUrl": "ws://st"}
+
+        # Neither yun.115.com/chat nor /s/ share links are drive tabs.
+        self.assertEqual(FakeBrowser(pages=[chat_tab, share_tab]).cloud().status(), {"browser": True, "logged_in": None})
+
+        # Before QR scan, 115.com/ root landing page can report logged_in: False; once /storage/ opens, it takes precedence.
+        browser = FakeBrowser(pages=[chat_tab, root_tab], results=[
+            {"logged_in": False, "user_id": "", "bridge": True},
+            {"logged_in": True, "user_id": "99", "bridge": True},
+            {"logged_in": True, "user_id": "100", "bridge": True},
+        ])
+        cloud = browser.cloud()
+        self.assertEqual(cloud.status(), {"browser": True, "logged_in": False, "user_id": ""})
+        self.assertEqual(browser.log[-1][0], "ws://root")
+
+        browser.pages.append(storage_tab)
+        self.assertEqual(cloud.status(), {"browser": True, "logged_in": True, "user_id": "99"})
+        self.assertEqual(browser.log[-1][0], "ws://st")
+
+        # If the cached target tab navigates away from 115.com drive (e.g. passportapi), _tab drops it.
+        storage_tab["url"] = "https://passportapi.115.com/login"
+        starred_tab = {"id": "star", "type": "page", "url": "https://115.com/storage/starred", "webSocketDebuggerUrl": "ws://star"}
+        browser.pages.append(starred_tab)
+        self.assertEqual(cloud.status(), {"browser": True, "logged_in": True, "user_id": "100"})
+        self.assertEqual(browser.log[-1][0], "ws://star")
+
+    def test_prelude_resolves_uid_without_window_user_id_in_115life_spa(self):
+        self.assertIn("resolveUid()", client.STATUS)
+        self.assertIn("webapi.115.com/files?aid=1&cid=0&offset=0&limit=1&format=json", client.STATUS)
+        self.assertIn("my.115.com/?ct=ajax&ac=nav", client.STATUS)
+        node = shutil.which("node")
+        if not node:
+            return
+        script = r"""
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const STATUS_SRC = %s;
+const ADD_SRC = %s;
+
+(async () => {
+  let mode = "logged_out";
+  const calls = [];
+  const win = { browserInterface: { CreateDownloadTask() {} } };
+  const ctx = vm.createContext({
+    window: win,
+    browserInterface: win.browserInterface,
+    URLSearchParams,
+    Date,
+    Object,
+    String,
+    JSON,
+    Promise,
+    encodeURIComponent,
+    fetch: async (url, init) => {
+      calls.push({ url, body: init && init.body ? String(init.body) : null });
+      if (mode === "logged_out") {
+        return { text: async () => "<!doctype html><html>login</html>" };
+      }
+      if (mode === "captcha_on_files") {
+        if (url.includes("webapi.115.com/files")) {
+          return { text: async () => JSON.stringify({ state: false, errcode: 911 }) };
+        }
+        if (url.includes("my.115.com/?ct=ajax&ac=nav")) {
+          return { text: async () => JSON.stringify({ state: true, data: { user_id: 888 } }) };
+        }
+      }
+      if (url.includes("webapi.115.com/files")) {
+        return { text: async () => JSON.stringify({ state: true, uid: 23312217 }) };
+      }
+      if (url.includes("ct=offline&ac=space")) {
+        return { text: async () => JSON.stringify({ state: true, sign: "sig1", time: 1700000000 }) };
+      }
+      if (url.includes("ct=lixian&ac=add_task_urls")) {
+        return { text: async () => JSON.stringify(mode === "expired_99" ? { state: false, errNo: 99 } : { state: true }) };
+      }
+      return { text: async () => JSON.stringify({ state: false }) };
+    },
+  });
+
+  const statusFn = vm.runInContext("(" + STATUS_SRC + ")", ctx);
+  const addFn = vm.runInContext("(" + ADD_SRC + ")", ctx);
+
+  // 1. Logged out -> logged_in: false, empty uid NOT cached
+  const s0 = JSON.parse(JSON.stringify(await statusFn({})));
+  assert.deepEqual(s0, { logged_in: false, user_id: "", bridge: true });
+  assert.equal(win.__115dlAuth, undefined);
+
+  // 2. Immediately after QR login -> resolves uid from webapi.115.com/files & caches for subsequent lixian calls
+  mode = "logged_in";
+  calls.length = 0;
+  const s1 = JSON.parse(JSON.stringify(await statusFn({})));
+  assert.deepEqual(s1, { logged_in: true, user_id: "23312217", bridge: true });
+  assert.equal(calls.length, 1);
+
+  const a1 = JSON.parse(JSON.stringify(await addFn({ urls: ["magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], folder: "" })));
+  assert.equal(a1.state, true);
+  // Used cached uid (only space + add_task_urls called, no extra files?limit=1 probe!)
+  assert.equal(calls.length, 3);
+  assert.ok(calls[2].body.includes("uid=23312217"));
+
+  // 3. errNo=99 immediately clears cached __115dlAuth
+  mode = "expired_99";
+  await addFn({ urls: ["magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], folder: "" });
+  assert.equal(win.__115dlAuth, undefined);
+
+  // 4. Captcha 911 on files falls back to my.115.com/?ct=ajax&ac=nav so status stays logged_in: true
+  mode = "captcha_on_files";
+  const s2 = JSON.parse(JSON.stringify(await statusFn({})));
+  assert.deepEqual(s2, { logged_in: true, user_id: "888", bridge: true });
+})().catch((err) => { console.error(err); process.exit(1); });
+""" % (json.dumps(client.STATUS), json.dumps(client.ADD_OFFLINE))
+        proc = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 class FakeCloud:

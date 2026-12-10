@@ -22,12 +22,47 @@ TRANSFER_PAGE = "chrome://transfer-frame/"
 RUNNING, FAILED, DONE = 12, 9, 11
 
 _PRELUDE = r"""
-  const uid = String(window.USER_ID || window.user_id || "");
   async function getJSON(url, init) {
     const response = await fetch(url, Object.assign({credentials: "include", cache: "no-store"}, init || {}));
     const text = await response.text();
-    try { return JSON.parse(text); } catch (error) { return {state: false, not_json: true}; }
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && (parsed.errNo === 99 || parsed.errno === 99 || parsed.errcode === 99)) {
+        delete window.__115dlAuth;
+      }
+      return parsed;
+    } catch (error) {
+      delete window.__115dlAuth;
+      return {state: false, not_json: true};
+    }
   }
+  async function resolveUid() {
+    // 115's legacy drive exposed window.USER_ID; the 115生活 SPA (/storage/allfiles) removed it.
+    const direct = String(window.USER_ID || window.user_id || "");
+    if (direct && direct !== "0") return direct;
+    const cached = window.__115dlAuth;
+    if (cached && cached.uid && (Date.now() - cached.at) < 15000) return cached.uid;
+    try {
+      const probe = await getJSON("https://webapi.115.com/files?aid=1&cid=0&offset=0&limit=1&format=json");
+      const resolved = (probe && probe.state && probe.uid) ? String(probe.uid) : "";
+      if (resolved && resolved !== "0") {
+        window.__115dlAuth = {uid: resolved, at: Date.now()};
+        return resolved;
+      }
+    } catch (error) {}
+    try {
+      const nav = await getJSON("https://my.115.com/?ct=ajax&ac=nav");
+      const navUid = (nav && nav.state && nav.data && (nav.data.user_id || nav.data.uid))
+        ? String(nav.data.user_id || nav.data.uid) : "";
+      if (navUid && navUid !== "0") {
+        window.__115dlAuth = {uid: navUid, at: Date.now()};
+        return navUid;
+      }
+    } catch (error) {}
+    delete window.__115dlAuth;
+    return "";
+  }
+  const uid = await resolveUid();
   let signing = null;
   async function lixian(action, fields) {
     // 115's offline plugin (offline_wl/offline5.0.js) signs every request this way;
@@ -220,6 +255,21 @@ def _message(result, fallback):
     return fallback
 
 
+def _is_primary_drive(page, home=""):
+    raw = page.get("url", "")
+    if home and raw == home:
+        return True
+    url = urlsplit(raw)
+    return url.hostname in ("115.com", "www.115.com") and (
+        "mode=wangpan" in url.query or url.path == "/storage" or url.path.startswith("/storage/")
+    )
+
+
+def _is_fallback_115(page):
+    url = urlsplit(page.get("url", ""))
+    return url.hostname in ("115.com", "www.115.com") and url.path in ("", "/", "/main")
+
+
 class Cloud115:
     def __init__(self, port=9222, connect=CDP, opener=urllib.request.urlopen, home=HOME):
         self.port, self.connect, self.opener, self.home = port, connect, opener, home
@@ -239,11 +289,17 @@ class Cloud115:
     def _tab(self, create):
         pages = self._pages()
         for page in pages:
-            if page.get("id") == self.target:
+            if page.get("id") == self.target and _is_primary_drive(page, self.home):
                 return page
         for page in pages:
-            url = urlsplit(page.get("url", ""))
-            if url.hostname in ("115.com", "www.115.com") and "mode=wangpan" in url.query:
+            if _is_primary_drive(page, self.home):
+                self.target = page["id"]
+                return page
+        for page in pages:
+            if page.get("id") == self.target and _is_fallback_115(page):
+                return page
+        for page in pages:
+            if _is_fallback_115(page):
                 self.target = page["id"]
                 return page
         if not create:
