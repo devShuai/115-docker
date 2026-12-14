@@ -43,6 +43,8 @@ RECENT = ("running", "failed", "done")
 # trip, at most 100 pages. Paging and typing reuse a scan for a minute; adding or deleting starts over.
 OFFLINE_PAGE, SCAN_BATCH, SCAN_PAGES, SCAN_SECONDS = 30, 5, 100, 60
 TRANSFER_KEYS = {0: "downloading", 1: "paused", 2: "done", 3: "failed", 4: "waiting"}
+# 115 Browser initializes _remain_time_sec to 100000000 (~1157 days) before HTTP transfer starts.
+UNKNOWN_REMAIN = 100_000_000
 ACTIVE = ("downloading", "verifying", "waiting")
 _AMOUNT = re.compile(r"\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)(?:i?B)?", re.IGNORECASE)
 HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
@@ -140,13 +142,18 @@ def transfer_view(item):
             progress = min(1.0, received_bytes / total_bytes)
     if state == "verifying" and not item.get("folder"):
         progress = 1.0  # File download finished; verification is a separate stage.
+    speed_raw = item.get("speed") or ""
+    speed = "" if state != "downloading" or amount(speed_raw) == 0 else _tidy(speed_raw, "/s")
+    remain = _number(item.get("remain")) if state == "downloading" else 0
+    if remain <= 0 or remain >= UNKNOWN_REMAIN:
+        remain = 0
     return {"id": str(item.get("id")), "name": item.get("name") or "", "state": state,
             "progress": progress,
             "verify": min(1.0, hashed) if state == "verifying" else None,
-            "speed": _tidy(item.get("speed"), "/s") if state == "downloading" else "",
-            "remain": _number(item.get("remain")) if state == "downloading" else 0,
+            "speed": speed,
+            "remain": remain,
             "received": "" if amount(received) == 0 else _tidy(received),
-            "total": "" if total in ("unknown", "大小未知") else _tidy(total),
+            "total": "" if total in ("unknown", "大小未知") or amount(total) == 0 else _tidy(total),
             "folder": bool(item.get("folder")), "error": item.get("error") or "", "ended": item.get("ended") or "",
             "local_id": None, "exists": None}
 
@@ -177,7 +184,11 @@ def delete_local(profile_dir, ids, root):
             failed.append({"id": identity, "name": name, "error": "还在下载，先在 115 浏览器里取消"})
             continue
         removed, inside = False, True
-        for raw in dict.fromkeys(p for p in (row["path"], row.get("current_path")) if p):
+        paths = [row["path"], row.get("current_path")]
+        if row["path"] and row.get("id") is not None:
+            chrome_part = f"{row['path']}.115chrome_{row['id']}_0"
+            paths.extend((chrome_part, chrome_part + ".cfg"))
+        for raw in dict.fromkeys(p for p in paths if p):
             path = Path(raw)
             real = path.resolve()
             if real == root or not real.is_relative_to(root):
@@ -208,6 +219,13 @@ def delete_local(profile_dir, ids, root):
     return {"deleted": deleted, "missing": missing, "failed": failed}
 
 
+def _partial_candidates(row):
+    current, target, identity = row.get("current_path") or "", row.get("path") or "", row.get("id")
+    chrome_part = f"{target}.115chrome_{identity}_0" if target and identity is not None else ""
+    ordered = (current, chrome_part) if current and current != target else (chrome_part, current)
+    return list(dict.fromkeys(p for p in ordered if p))
+
+
 def disk_bytes(row):
     """Bytes written so far by a running download, read from its partial file.
 
@@ -215,12 +233,17 @@ def disk_bytes(row):
     download changes state, so this is the only live figure when the transfer list
     page is closed. Returns None when it cannot tell.
     """
-    path, total = row.get("current_path") or "", row.get("total") or 0
-    if row.get("key") != "downloading" or not path:
+    total = row.get("total") or 0
+    if row.get("key") != "downloading":
         return None
-    try:
-        info = os.stat(path)
-    except OSError:
+    info = None
+    for path in _partial_candidates(row):
+        try:
+            info = os.stat(path)
+            break
+        except OSError:
+            continue
+    if info is None:
         return None
     written = info.st_size
     allocated = getattr(info, "st_blocks", 0) * 512

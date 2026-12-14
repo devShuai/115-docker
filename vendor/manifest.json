@@ -650,6 +650,14 @@
       "size": 12156
     },
     {
+      "name": "debian/libeatmydata1_131-2+b1_amd64.deb",
+      "url": "https://deb.debian.org/debian/pool/main/libe/libeatmydata/libeatmydata1_131-2%2bb1_amd64.deb",
+      "version": "131-2+b1",
+      "component": "Debian runtime dependency",
+      "sha256": "a933fa1048561ebd28f1c6f7d84fd1df582e75556079843c587fac21f0181c15",
+      "size": 7044
+    },
+    {
       "name": "debian/libedit2_3.1-20250104-1_amd64.deb",
       "url": "https://deb.debian.org/debian/pool/main/libe/libedit/libedit2_3.1-20250104-1_amd64.deb",
       "version": "3.1-20250104-1",

@@ -14,6 +14,7 @@ export VNC_FPS="${VNC_FPS:-30}"
 export KASM_THREADS="${KASM_THREADS:-2}"
 export KASM_WEBP_BUDGET="${KASM_WEBP_BUDGET:-0}"
 export ENABLE_DOWNLOAD_API="${ENABLE_DOWNLOAD_API:-true}"
+export ASYNC_DOWNLOAD_SYNC="${ASYNC_DOWNLOAD_SYNC:-true}"
 export BROWSER_DEBUG_PORT="${BROWSER_DEBUG_PORT:-9222}"
 export DOWNLOAD_API_PORT="${DOWNLOAD_API_PORT:-1151}"
 # Container UIs may pass an empty TZ, which glibc would treat as UTC.
@@ -49,9 +50,9 @@ for size in "$DISPLAY_WIDTH" "$DISPLAY_HEIGHT"; do
     echo 'Initial display dimensions must be between 100 and 8192.' >&2; exit 1;
   }
 done
-for flag in "$AUTO_START" "$ENABLE_COOKIE_EXTENSION" "$ENABLE_DOWNLOAD_API"; do
+for flag in "$AUTO_START" "$ENABLE_COOKIE_EXTENSION" "$ENABLE_DOWNLOAD_API" "$ASYNC_DOWNLOAD_SYNC"; do
   [[ "$flag" == true || "$flag" == false ]] || {
-    echo 'AUTO_START, ENABLE_COOKIE_EXTENSION and ENABLE_DOWNLOAD_API must be true or false.' >&2; exit 1;
+    echo 'AUTO_START, ENABLE_COOKIE_EXTENSION, ENABLE_DOWNLOAD_API and ASYNC_DOWNLOAD_SYNC must be true or false.' >&2; exit 1;
   }
 done
 for port in "$BROWSER_DEBUG_PORT" "$DOWNLOAD_API_PORT"; do

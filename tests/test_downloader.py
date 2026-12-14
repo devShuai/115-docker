@@ -1199,6 +1199,43 @@ class ViewTests(unittest.TestCase):
         other = server.live_transfers([dict(live, id=6)], [running], {"5": (1024, 512.0)})[0]
         self.assertEqual(other["progress"], 0, "another task's file never moves this one")
 
+    def test_uninitialized_115_transfer_sentinel_and_115chrome_partial_files(self):
+        stalled = {"id": 2480, "name": "a.mp4", "status": 0, "progress": 0,
+                   "speed": "0B/s", "remain": 100000000, "received": "0B", "total": "0B"}
+        view = server.transfer_view(stalled)
+        self.assertEqual((view["state"], view["speed"], view["remain"], view["received"], view["total"]),
+                         ("downloading", "", 0, "", ""))
+        # When 115's transfer page sits at 0B/s + 100000000 remain, measured disk progress still fills in speed & ETA.
+        running = {"id": 2480, "name": "a.mp4", "received": 0, "total": 4096, "key": "downloading"}
+        merged = server.live_transfers([stalled], [running], {"2480": (1024, 512.0)})[0]
+        self.assertEqual((merged["progress"], merged["speed"], merged["remain"]), (0.25, "512 B/s", 6))
+
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "video.mp4"
+            part = Path(f"{target}.115chrome_42_0")
+            cfg = Path(f"{target}.115chrome_42_0.cfg")
+            part.write_bytes(b"x" * 600)
+            cfg.write_bytes(b"c" * 64)
+            row = {"id": 42, "name": "video.mp4", "path": str(target), "current_path": str(target),
+                   "received": 0, "total": 1000, "key": "downloading", "finished": None}
+            self.assertEqual(server.disk_bytes(row), 600)
+            self.assertEqual(server.disk_bytes(dict(row, current_path="")), 600)
+
+            # Orphaned .115chrome_<id>_0 + .cfg files from an interrupted/failed transfer are cleaned by delete_local.
+            profile = Path(directory) / "profile"
+            database = profile / "Default/HistoryEx"
+            database.parent.mkdir(parents=True)
+            connection = sqlite3.connect(database)
+            connection.execute("CREATE TABLE downloads (id INTEGER PRIMARY KEY, target_path TEXT, current_path TEXT, "
+                               "received_bytes INT, total_bytes INT, state INT, start_time INT, end_time INT)")
+            connection.execute("INSERT INTO downloads VALUES (42, ?, '', 0, 1000, 3, 1000, 1001)", (str(target),))
+            connection.commit()
+            connection.close()
+            outcome = server.delete_local(profile, [42], directory)
+            self.assertEqual(outcome["deleted"], [{"id": 42, "name": "video.mp4"}])
+            self.assertFalse(part.exists())
+            self.assertFalse(cfg.exists())
+
     def test_speed_comes_from_successive_polls(self):
         with tempfile.TemporaryDirectory() as directory:
             partial = Path(directory) / "a.crdownload"

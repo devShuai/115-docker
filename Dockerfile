@@ -57,6 +57,7 @@ RUN mkdir -p /etc/115 /opt/Downloads /opt/.cache /opt/.config \
     && rsvg-convert -w 1920 -h 1080 /usr/share/backgrounds/115/desktop.svg \
        -o /usr/share/backgrounds/115/desktop.png \
     && test -x /usr/local/115Browser/115Browser \
+    && test -f /usr/lib/x86_64-linux-gnu/libeatmydata.so \
     && test -x /usr/bin/Xtigervnc \
     && test -x /usr/bin/Xkasmvnc \
     && test -f /usr/share/kasmvnc/www/vnc.html \

@@ -150,6 +150,39 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("--disable-features=PartitionAllocUnretainedDanglingPtr", script)
         self.assertEqual(script.count("--disable-features"), 1)
 
+    def test_browser_preloads_eatmydata_by_default_and_allows_disabling(self):
+        deb = ROOT / "vendor/debian/libeatmydata1_131-2+b1_amd64.deb"
+        self.assertTrue(deb.is_file())
+        browser_dir = self.directory / "browser"
+        browser_dir.mkdir()
+        fake_browser = browser_dir / "115Browser"
+        fake_browser.write_text(
+            "#!" + sys.executable + "\n"
+            "import json, os\n"
+            "print(json.dumps({'preload': os.environ.get('LD_PRELOAD', '')}))\n"
+        )
+        fake_browser.chmod(0o755)
+        fake_lib = self.directory / "libeatmydata.so"
+        fake_lib.write_bytes(b"so")
+        base_env = {k: v for k, v in os.environ.items() if k not in ("LD_PRELOAD", "ASYNC_DOWNLOAD_SYNC")}
+        base_env.update(self.environment, BROWSER_DIR=str(browser_dir), EATMYDATA_LIB=str(fake_lib))
+
+        def run_browser(**extra):
+            res = subprocess.run([BASH, str(ROOT / "runtime/115.sh")], env={**base_env, **extra},
+                                 capture_output=True, text=True, timeout=5)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return json.loads(res.stdout)["preload"]
+
+        self.assertEqual(run_browser(), str(fake_lib))
+        self.assertEqual(run_browser(LD_PRELOAD="/tmp/other.so"), f"{fake_lib}:/tmp/other.so")
+        self.assertEqual(run_browser(LD_PRELOAD=str(fake_lib)), str(fake_lib))
+        self.assertEqual(run_browser(ASYNC_DOWNLOAD_SYNC="false", LD_PRELOAD="/tmp/other.so"), "/tmp/other.so")
+        bad = subprocess.run([BASH, str(ROOT / "runtime/entrypoint.sh")],
+                             env={**base_env, "PASSWORD": "Check123", "ASYNC_DOWNLOAD_SYNC": "maybe"},
+                             capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("ASYNC_DOWNLOAD_SYNC", bad.stderr)
+
     def test_cookie_extension_requires_values(self):
         with self.assertRaisesRegex(ValueError, "no COOKIE values"):
             self.execute(ENABLE_COOKIE_EXTENSION="true")

@@ -103,7 +103,7 @@ docker compose ps
 docker compose logs --tail=100 browser115
 ```
 
-工程内包含 **291 个 Debian 依赖包，共 297 个锁定归档，约 327 MiB**。安装步骤在 BuildKit `--network=none` 下执行，不访问 apt 源，也不下载 npm 或 Python 依赖；首次构建仍需拉取（或预先缓存）Debian 基础镜像和 Dockerfile 前端。复制工程时要带上 `vendor/`，缺失的归档可以用 `python3 scripts/vendor.py --fetch` 按固定来源补齐并校验。
+工程内包含 **292 个 Debian 依赖包，共 298 个锁定归档，约 327 MiB**。安装步骤在 BuildKit `--network=none` 下执行，不访问 apt 源，也不下载 npm 或 Python 依赖；首次构建仍需拉取（或预先缓存）Debian 基础镜像和 Dockerfile 前端。复制工程时要带上 `vendor/`，缺失的归档可以用 `python3 scripts/vendor.py --fetch` 按固定来源补齐并校验。
 
 ### 方式三：群晖 Container Manager
 
@@ -343,6 +343,7 @@ curl -u 115 -H 'Content-Type: application/json' \
 | `REMOTE_USER` / `REMOTE_BACKEND` | 同名 | `115` / `kasm`；后端可改为 `legacy` |
 | `ENABLE_DOWNLOAD_API` | 同名 | `true`；关闭后下载接口和登录保持都会停止 |
 | `AUTO_DOWNLOAD_SINGLE` | 同名 | `true`；单文件云下载完成后自动下载到 NAS 的初始开关（之后可在下载页或 `/api/settings` 持久化修改） |
+| `ASYNC_DOWNLOAD_SYNC` | 同名 | `true`；通过 `libeatmydata` 将 115 浏览器高频 `.cfg` 的同步刷盘合并到页缓存，避免 Btrfs/机械盘批量下载卡顿（不影响 Python 登录与自动下载状态落盘） |
 | — | `KEEP_115_LOGIN` | `true`；设为 `false` 关闭自动保持登录 |
 | `AUTO_START` | 同名 | `true`；容器启动时自动打开 115 浏览器 |
 | `TZ` | 同名 | `Asia/Shanghai`；留空也使用北京时间 |
