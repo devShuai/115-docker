@@ -213,6 +213,10 @@ test('NAS badges, server-side missing/done filter, search composition and picker
   assert.equal(context.calls.at(-1)[0], 'api/offline?state=done&page=1&q=archive&nas=missing');
   assert.equal(elements.get('cloud-q-meta').textContent, '找到 2 个');
 
+  // Partial page (< 30 items while warming folder cache) continues from page 1 without skipping items 3..30
+  await run("runCloudSearch('archive', true)");
+  assert.equal(context.calls.at(-1)[0], 'api/offline?state=done&page=1&q=archive&nas=missing');
+
   run("setCloudNasFilter('all');");
   await run("runCloudSearch('', false)");
   assert.equal(elements.get('cloud-q-meta').textContent, '');

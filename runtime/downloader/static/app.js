@@ -521,7 +521,7 @@ async function runCloudSearch(query, append = false, silentRefresh = false) {
     return;
   }
   const searchState = tab === "cloud-done" ? "done" : "all";
-  const nextPage = append ? cloudSearch.page + 1 : 1;
+  const nextPage = append ? Math.floor(cloudSearch.tasks.length / 30) + 1 : 1;
   const seq = ++cloudSearch.seq;
   cloudSearch.state = searchState;
   if (!silentRefresh) {
