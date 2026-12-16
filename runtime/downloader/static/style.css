@@ -89,6 +89,7 @@ main { display: flex; flex-direction: column; gap: 16px; max-width: 1040px; marg
   display: flex; align-items: center; min-height: 42px; padding: 0 16px;
   border-bottom: 1px solid var(--line); font-size: 13px; color: var(--text-2);
 }
+.waiting-head { justify-content: space-between; gap: 12px; padding-right: 8px; }
 
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px; padding: 0 14px;
@@ -209,7 +210,14 @@ main { display: flex; flex-direction: column; gap: 16px; max-width: 1040px; marg
   background: var(--accent); color: #fff; font-size: 11px; font-weight: 600; line-height: 18px; text-align: center;
   vertical-align: 1px; font-variant-numeric: tabular-nums;
 }
+.count.subtle { background: var(--track); color: var(--text-2); font-weight: 500; }
 .count:empty { display: none; }
+.cloud-bar {
+  display: flex; align-items: center; gap: 10px; padding: 8px 12px 8px 16px;
+  border-bottom: 1px solid var(--line); background: var(--panel);
+}
+.cloud-q { flex: 1; width: auto; min-width: 0; max-width: 340px; }
+.cloud-q-meta { font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .tasks { margin: 0; padding: 0; list-style: none; }
 .task { padding: 10px 16px; border-bottom: 1px solid var(--line); }
 .task:last-child { border-bottom: 0; }
@@ -420,4 +428,6 @@ main { display: flex; flex-direction: column; gap: 16px; max-width: 1040px; marg
   .task { padding: 10px 12px; }
   .bar, .task-meta, .task.selectable .bar, .task.selectable .task-meta { margin-left: 0; }
   .bulk { padding-left: 12px; }
+  .cloud-bar { flex-wrap: wrap; padding: 8px 12px; }
+  .cloud-q { max-width: none; flex-basis: 100%; }
 }

@@ -106,6 +106,9 @@ def _tidy(text, suffix=""):
 def offline_view(task, auto=None):
     status = _number(task.get("status"))
     state = DISPLAY_KEYS.get(task.get("display_status")) or OFFLINE_KEYS.get(status, "waiting")
+    has_target = bool((task.get("pick_code") or "").strip()) or (
+        bool(str(task.get("file_id") or "").strip().lstrip("0")) and bool((task.get("name") or "").strip())
+    )
     view = {"hash": task.get("info_hash"), "name": task.get("name") or task.get("url") or "",
             "status": OFFLINE_STATES.get(status, str(status)),
             "state": state,
@@ -114,7 +117,7 @@ def offline_view(task, auto=None):
             "size": _number(task.get("size")),
             "speed": _number(task.get("rateDownload")), "left": _number(task.get("left_time")),
             "added": task.get("add_time"), "folder": str(task.get("file_category")) == "0",
-            "ready": status == 2 and bool(task.get("pick_code")) and str(task.get("move", 1)) not in ("0", "-1")}
+            "ready": status == 2 and has_target and str(task.get("move", 1)) not in ("0", "-1")}
     if auto:
         view["auto"] = auto
     return view

@@ -48,7 +48,10 @@
     </form>
 
     <section id="waiting" class="panel" hidden>
-      <div class="panel-head" id="waiting-head">等待云下载完成</div>
+      <div class="panel-head waiting-head">
+        <span id="waiting-head">等待云下载完成</span>
+        <button id="waiting-clear" class="btn ghost" type="button" hidden>收起</button>
+      </div>
       <ul id="waiting-list" class="tasks"></ul>
     </section>
 
@@ -99,7 +102,12 @@
         <button id="tab-nas" class="tab" type="button" role="tab" aria-selected="true" aria-controls="nas">下载中<span id="count-nas" class="count"></span></button>
         <button id="tab-recent" class="tab" type="button" role="tab" aria-selected="false" aria-controls="recent">最近下载</button>
         <button id="tab-cloud" class="tab" type="button" role="tab" aria-selected="false" aria-controls="cloud">云下载<span id="count-cloud" class="count"></span></button>
-        <button id="tab-cloud-done" class="tab" type="button" role="tab" aria-selected="false" aria-controls="cloud-done">云下载完成</button>
+        <button id="tab-cloud-done" class="tab" type="button" role="tab" aria-selected="false" aria-controls="cloud-done">云下载完成<span id="count-cloud-done" class="count subtle"></span></button>
+      </div>
+      <div id="cloud-bar" class="cloud-bar" hidden>
+        <input id="cloud-q" class="filter cloud-q" type="search" placeholder="搜索云下载任务名或哈希…" aria-label="搜索云下载任务">
+        <span id="cloud-q-meta" class="cloud-q-meta"></span>
+        <button id="cloud-q-clear" class="btn ghost" type="button" hidden>清除</button>
       </div>
       <div id="bulk" class="bulk" hidden>
         <label class="check"><input id="bulk-all" type="checkbox"><span id="bulk-text">全选</span></label>
@@ -107,6 +115,7 @@
       </div>
       <ul id="nas" class="tasks" role="tabpanel" aria-labelledby="tab-nas"></ul>
       <p id="nas-note" class="note" hidden>115 浏览器的传输列表没有打开，进度按磁盘上已写入的数据估算。</p>
+      <p id="nas-done-hint" class="note more" hidden><span id="nas-done-hint-text"></span><button id="nas-go-cloud-done" class="btn ghost" type="button">查看云下载完成</button></p>
       <ul id="recent" class="tasks" role="tabpanel" aria-labelledby="tab-recent" hidden></ul>
       <ul id="cloud" class="tasks" role="tabpanel" aria-labelledby="tab-cloud" hidden></ul>
       <p id="cloud-more" class="note more" hidden><span id="cloud-more-text"></span><button id="cloud-more-btn" class="btn ghost" type="button">加载更多</button></p>

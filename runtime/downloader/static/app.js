@@ -257,6 +257,7 @@ function renderTransfers() {
   pickable.recent = finished.filter(onNas).map((item) => String(item.local_id));
   renderBulk();
   $("nas-note").hidden = tab !== "nas" || transfers.live || !running.length;
+  if (typeof updateNasDoneHint === "function") updateNasDoneHint();
   $("count-nas").textContent = transfers.active || "";
   const busy = transfers.active > 0;
   $("activity").hidden = !busy;
@@ -278,14 +279,77 @@ function renderTransfers() {
 const AUTO = {"等待云下载完成": "完成后自动下载到 NAS", "已开始下载到 NAS": "已自动下载到 NAS", "云下载失败": "未能自动下载"};
 // Older failures stay in 115's own 下载失败 list instead of crowding 云下载.
 const FAILED_SECONDS = 7 * 86400;
+const WAITING_TTL = 24 * 3600 * 1000;
 const waiting = new Map();
 let cloud = [], cloudCounts = {}, cloudLoaded = false, oldFailures = false;
 // Older pages of 115's failed and finished lists, loaded with 加载更多 below the newest page.
 const older = {failed: {page: 1, tasks: [], end: false}, done: {page: 1, tasks: [], end: false}};
+const cloudSearch = {q: "", state: "", page: 1, count: 0, tasks: [], busy: false, seq: 0, timer: 0};
+
+function saveWaiting() {
+  try {
+    const items = [];
+    for (const [hash, entry] of waiting) {
+      if (!hash) continue;
+      items.push([hash, {
+        name: entry.name || (entry.task && entry.task.name) || "",
+        auto: !!entry.auto,
+        autoSingle: !!entry.autoSingle,
+        since: entry.since || Date.now(),
+        existing: !!entry.existing,
+        opened: !!entry.opened,
+        done: !!(entry.done || (entry.task && entry.task.state === "done")),
+        folder: !!(entry.folder || (entry.task && entry.task.folder)),
+      }]);
+    }
+    if (items.length) localStorage.setItem("115-waiting", JSON.stringify(items));
+    else localStorage.removeItem("115-waiting");
+  } catch (error) {
+    // Storage may be disabled in private mode; in-memory tracking still works.
+  }
+}
+
+function loadWaiting() {
+  try {
+    const raw = JSON.parse(localStorage.getItem("115-waiting") || "[]");
+    if (!Array.isArray(raw)) return;
+    const now = Date.now();
+    for (const pair of raw) {
+      if (!Array.isArray(pair) || typeof pair[0] !== "string" || !pair[0] || !pair[1] || typeof pair[1] !== "object") continue;
+      const [hash, entry] = pair;
+      if (now - Number(entry.since || 0) > WAITING_TTL) continue;
+      waiting.set(hash, {
+        name: String(entry.name || ""),
+        auto: !!entry.auto,
+        autoSingle: !!entry.autoSingle,
+        since: Number(entry.since) || now,
+        existing: !!entry.existing,
+        opened: !!entry.opened,
+        done: !!entry.done,
+        folder: !!entry.folder,
+      });
+    }
+  } catch (error) {
+    // Ignore corrupted storage entries.
+  }
+}
+
+function updateNasDoneHint() {
+  const hint = $("nas-done-hint");
+  if (!hint) return;
+  const hasRunningNas = transfers.items.some((item) => RUNNING.has(item.state) || item.state === "paused");
+  const doneCount = Number(cloudCounts.done) || 0;
+  const showHint = tab === "nas" && transfersLoaded && !hasRunningNas && doneCount > 0;
+  hint.hidden = !showHint;
+  if (showHint) {
+    $("nas-done-hint-text").textContent = "115 云下载完成的任务在「云下载完成」（共 " + doneCount + " 个），点右侧可挑文件继续下载到 NAS";
+  }
+}
 
 // selectable: a row of the 云下载 tabs, which can be ticked for deleting.
 function cloudRow(node, task, selectable) {
   const running = task.state === "downloading";
+  const actionLabel = task.folder ? "选文件下到 NAS" : "下到 NAS";
   paint(node, {
     state: task.state, live: running, name: task.name, folder: task.folder,
     bar: running || (task.state === "waiting" && task.percent > 0) ? task.percent / 100 : null,
@@ -294,7 +358,7 @@ function cloudRow(node, task, selectable) {
            running && task.left > 0 ? "剩余 " + duration(task.left) : "", AUTO[task.auto] || ""],
     // Tasks marked for automatic download go to the NAS whole; picking from them too would download twice.
     action: task.ready && task.hash && task.auto !== "等待云下载完成"
-      ? {label: "选择内容", run: () => openOffline(task.hash)} : null,
+      ? {label: actionLabel, run: () => openOffline(task.hash)} : null,
     select: selectable && task.hash ? selectView(node, task.hash) : null,
   });
 }
@@ -314,6 +378,8 @@ async function refreshCloud() {
     }
   }
   $("count-cloud").textContent = cloud.filter((task) => task.state === "downloading").length || "";
+  $("count-cloud-done").textContent = cloudCounts.done || "";
+  updateNasDoneHint();
   updateWaiting();
 }
 
@@ -333,7 +399,30 @@ function cloudLists() {
 function renderCloud() {
   const lists = cloudLists(), key = (task) => task.hash || task.name;
   const row = (node, task) => cloudRow(node, task, true);
-  sync($("cloud"), lists.cloud, key, row, "没有进行中的云下载");
+  $("count-cloud-done").textContent = cloudCounts.done || "";
+  updateNasDoneHint();
+  const inCloudTab = tab === "cloud" || tab === "cloud-done";
+  $("cloud-bar").hidden = !inCloudTab;
+  if (inCloudTab) {
+    $("cloud-q").placeholder = tab === "cloud-done" ? "在已完成的云下载中搜索名称或哈希…" : "在全部云下载任务中搜索名称或哈希…";
+  }
+  $("cloud-q-clear").hidden = !cloudSearch.q;
+  if (cloudSearch.q && inCloudTab) {
+    const targetList = tab === "cloud-done" ? $("cloud-done") : $("cloud");
+    const emptyText = cloudSearch.busy ? "正在搜索云下载任务…" : "没有找到匹配「" + cloudSearch.q + "」的云下载任务";
+    sync(targetList, cloudSearch.tasks, key, row, emptyText);
+    pickable[tab] = cloudSearch.tasks.filter((task) => task.hash).map((task) => task.hash);
+    $("cloud-q-meta").textContent = cloudSearch.busy ? "搜索中…" : "找到 " + cloudSearch.count + " 个";
+    const moreSearch = Math.max(0, cloudSearch.count - cloudSearch.tasks.length);
+    $("cloud-more").hidden = tab !== "cloud" || !moreSearch;
+    $("cloud-more-text").textContent = "已列出 " + cloudSearch.tasks.length + " 个，共 " + cloudSearch.count + " 个";
+    $("cloud-done-more").hidden = tab !== "cloud-done" || !moreSearch;
+    $("cloud-done-more-text").textContent = "已列出 " + cloudSearch.tasks.length + " 个，共 " + cloudSearch.count + " 个";
+    renderBulk();
+    return;
+  }
+  $("cloud-q-meta").textContent = "";
+  sync($("cloud"), lists.cloud, key, row, "没有进行中的云下载（已完成的任务在「云下载完成」页签）");
   sync($("cloud-done"), lists.done, key, row, "最近没有完成的云下载");
   pickable.cloud = lists.cloud.filter((task) => task.hash).map((task) => task.hash);
   pickable["cloud-done"] = lists.done.filter((task) => task.hash).map((task) => task.hash);
@@ -345,6 +434,45 @@ function renderCloud() {
   $("cloud-done-more").hidden = tab !== "cloud-done" || !moreDone;
   $("cloud-done-more-text").textContent = "已列出 " + lists.done.length + " 个，共 " + (cloudCounts.done || 0) + " 个";
   renderBulk();
+}
+
+async function runCloudSearch(query, append = false) {
+  const q = query.trim();
+  cloudSearch.q = q;
+  if (!q) {
+    cloudSearch.tasks = [];
+    cloudSearch.count = 0;
+    cloudSearch.page = 1;
+    cloudSearch.busy = false;
+    renderCloud();
+    return;
+  }
+  const searchState = tab === "cloud-done" ? "done" : "all";
+  const nextPage = append ? cloudSearch.page + 1 : 1;
+  const seq = ++cloudSearch.seq;
+  cloudSearch.state = searchState;
+  cloudSearch.busy = true;
+  if (!append) cloudSearch.tasks = [];
+  renderCloud();
+  const moreBtn = $(tab === "cloud-done" ? "cloud-done-more-btn" : "cloud-more-btn");
+  if (append) moreBtn.disabled = true;
+  try {
+    const data = await api("api/offline?state=" + searchState + "&page=" + nextPage + "&q=" + encodeURIComponent(q));
+    if (seq !== cloudSearch.seq) return;
+    const known = new Set(append ? cloudSearch.tasks.map((task) => task.hash) : []);
+    const incoming = (data.tasks || []).filter((task) => !task.hash || !known.has(task.hash));
+    cloudSearch.tasks = append ? cloudSearch.tasks.concat(incoming) : incoming;
+    cloudSearch.page = nextPage;
+    cloudSearch.count = Number(data.count) || cloudSearch.tasks.length;
+  } catch (error) {
+    if (seq === cloudSearch.seq) say(error.message, false);
+  } finally {
+    if (append) moreBtn.disabled = false;
+    if (seq === cloudSearch.seq) {
+      cloudSearch.busy = false;
+      renderCloud();
+    }
+  }
 }
 
 function hiddenFailures() {
@@ -384,54 +512,92 @@ function forgetTasks(hashes) {
   const gone = new Set(hashes);
   if (!gone.size) return;
   cloud = cloud.filter((task) => !gone.has(task.hash));
+  if (typeof cloudSearch !== "undefined" && cloudSearch.tasks.length) {
+    const before = cloudSearch.tasks.length;
+    cloudSearch.tasks = cloudSearch.tasks.filter((task) => !gone.has(task.hash));
+    cloudSearch.count = Math.max(0, cloudSearch.count - (before - cloudSearch.tasks.length));
+  }
   for (const list of Object.values(older)) Object.assign(list, {page: 1, tasks: [], end: false});
   for (const hash of gone) {
     waiting.delete(hash);
     picked.delete(hash);
   }
+  if (typeof saveWaiting === "function") saveWaiting();
+  if (typeof updateWaiting === "function") updateWaiting();
 }
 
 function updateWaiting() {
+  let changed = false;
   for (const [hash, entry] of waiting) {
     const task = cloud.find((item) => item.hash === hash);
     if (!task) {
-      if (entry.existing) {
+      if (entry.existing && !entry.opened) {
         // An older task that is no longer on the first page: open it if it has finished.
+        entry.opened = true;
+        changed = true;
         openOffline(hash, true);
-      } else if (Date.now() - entry.since > 600000) {
+      } else if (!entry.done && Date.now() - entry.since > (typeof WAITING_TTL === "number" ? WAITING_TTL : 600000)) {
         waiting.delete(hash);
+        changed = true;
       }
       continue;
     }
     entry.task = task;
+    if (task.name && entry.name !== task.name) {
+      entry.name = task.name;
+      changed = true;
+    }
+    if (!!task.folder !== !!entry.folder) {
+      entry.folder = !!task.folder;
+      changed = true;
+    }
     if (task.state === "failed" || task.auto === "云下载失败") {
       waiting.delete(hash);
+      changed = true;
       say("云下载失败：" + task.name + (task.text ? "（" + task.text + "）" : ""), false);
     } else if (task.auto === "已开始下载到 NAS") {
       waiting.delete(hash);
+      changed = true;
       say("云下载已完成，开始下载到 NAS：" + task.name, true);
       boost();
-    } else if (!entry.auto && task.auto !== "等待云下载完成" && task.ready && waiting.size === 1 && !picker.listing && !picker.busy) {
-      // A single new task finished (115 often finishes known files at once): show what it contains.
-      openOffline(hash);
+    } else if (task.state === "done" && task.ready && task.auto !== "等待云下载完成") {
+      if (!entry.done) {
+        entry.done = true;
+        changed = true;
+      }
+      if (!entry.auto && !entry.opened && waiting.size === 1 && !picker.listing && !picker.busy) {
+        // A single new task finished (115 often finishes known files at once): show what it contains.
+        entry.opened = true;
+        changed = true;
+        openOffline(hash);
+      }
     }
   }
+  if (changed) saveWaiting();
   const entries = [...waiting.entries()];
   $("waiting").hidden = !entries.length;
-  $("waiting-head").textContent = entries.every(([, entry]) => entry.auto)
+  if ($("waiting-clear")) $("waiting-clear").hidden = !entries.length;
+  const doneEntries = entries.filter(([, entry]) => entry.done || (entry.task && entry.task.state === "done"));
+  $("waiting-head").textContent = entries.length && doneEntries.length === entries.length
+    ? "云下载已完成，点右侧按钮选择文件继续下载到 NAS"
+    : doneEntries.length > 0
+    ? "部分云下载已完成，可先点右侧按钮选择文件下载到 NAS"
+    : entries.every(([, entry]) => entry.auto)
     ? "等待云下载完成，完成后会自动下载到 NAS"
     : entries.every(([, entry]) => entry.auto || entry.autoSingle)
     ? "等待云下载完成，单文件会自动下载到 NAS，多文件目录可选择内容"
     : "等待云下载完成，完成后可以选择要下载到 NAS 的内容";
-  sync($("waiting-list"), entries, ([hash]) => hash, (node, [hash, entry]) => cloudRow(node, entry.task ||
-    {hash, name: entry.name, state: "waiting", percent: 0, text: "已提交", auto: entry.auto || entry.autoSingle ? "等待云下载完成" : ""}), "");
+  sync($("waiting-list"), entries, ([hash]) => hash, (node, [hash, entry]) => cloudRow(node, entry.task || (entry.done
+    ? {hash, name: entry.name || hash, state: "done", percent: 100, text: "已完成", folder: !!entry.folder, ready: true}
+    : {hash, name: entry.name || hash, state: "waiting", percent: 0, text: "已提交",
+       folder: !!entry.folder, auto: entry.auto || entry.autoSingle ? "等待云下载完成" : ""})), "");
 }
 
 async function addLinks(text) {
   const auto = $("auto").checked;
   const data = await api("api/offline", {links: text, to_nas: auto});
   for (const task of data.tasks) {
-    waiting.set(task.hash, {name: task.name, auto, autoSingle: !!data.auto_single, since: Date.now()});
+    waiting.set(task.hash, {name: task.name, auto, autoSingle: !!data.auto_single, since: Date.now(), opened: false, done: false});
   }
   const failed = data.failed.map((item) => item.error).join("；");
   say((data.added ? "已添加 " + data.added + " 个云下载任务" : "没有添加新任务")
@@ -439,9 +605,12 @@ async function addLinks(text) {
   const existing = !data.added && data.failed.length === 1 && data.failed[0].hash;
   if (existing) {
     // Already in the cloud list: follow it like a new task.
-    waiting.set(existing, {name: data.failed[0].url, auto: false, since: Date.now(), existing: true});
+    waiting.set(existing, {name: data.failed[0].url, auto: false, since: Date.now(), existing: true, opened: false, done: false});
   }
-  if (data.added || existing) setInput("");
+  if (data.added || existing) {
+    setInput("");
+    saveWaiting();
+  }
   updateWaiting();
   kickCloud();
 }
@@ -482,7 +651,8 @@ function redraw() {
 
 async function deleteTasks(hashes) {
   if (!hashes.length) return;
-  const first = cloud.concat(older.failed.tasks, older.done.tasks).find((task) => task.hash === hashes[0]);
+  const extraTasks = typeof cloudSearch !== "undefined" ? cloudSearch.tasks : [];
+  const first = cloud.concat(older.failed.tasks, older.done.tasks, extraTasks).find((task) => task.hash === hashes[0]);
   const answer = await ask({
     title: hashes.length === 1 ? "删除云下载任务「" + (first ? first.name : hashes[0]) + "」？"
       : "删除选中的 " + hashes.length + " 个云下载任务？",
@@ -556,7 +726,16 @@ function nasReport({deleted, missing, failed, error}) {
 
 // context: "browse" for drive browsing, "content" for a cloud download result or a share.
 const picker = {listing: null, items: [], rows: [], selected: new Set(), last: -1, loaded: 0, share: null, stack: [],
-                busy: false, context: "browse"};
+                busy: false, context: "browse", offlineHash: ""};
+
+function savePicker(target) {
+  try {
+    if (target) sessionStorage.setItem("115-picker", JSON.stringify(target));
+    else sessionStorage.removeItem("115-picker");
+  } catch (error) {
+    // Storage may be unavailable; current session still works.
+  }
+}
 
 // Browsing sorts newest first by completion time (when the file entered the drive);
 // a download's own files and shares read best by name, e.g. episodes in order.
@@ -839,6 +1018,11 @@ async function fetchItems(items, label) {
       await api("api/download", {items: items.map((item) => ({n: item.n, pc: item.pc, is_dir: item.is_dir}))});
     }
     say("已开始下载" + label + "到 NAS", true);
+    if (picker.offlineHash && waiting.delete(picker.offlineHash)) {
+      saveWaiting();
+      updateWaiting();
+    }
+    savePicker(null);
     picker.rows.forEach((ref, index) => check(index, false));
     selectTab("nas");
     boost();
@@ -910,7 +1094,12 @@ function dropItems(ids) {
 }
 
 function browseDrive(cid, context = picker.context) {
-  return load(api("api/browse", {kind: "drive", cid: String(cid), ...order(context)}), {context});
+  const targetCid = String(cid);
+  picker.offlineHash = "";
+  return load(api("api/browse", {kind: "drive", cid: targetCid, ...order(context)}), {context}).then((opened) => {
+    if (opened) savePicker({kind: "drive", cid: targetCid, context});
+    return opened;
+  });
 }
 
 function loadShare(options) {
@@ -931,18 +1120,29 @@ function openShareLevel(index) {
 }
 
 async function openOffline(hash, quiet) {
-  waiting.delete(hash);
+  const entry = waiting.get(hash);
+  if (entry && !entry.opened) {
+    entry.opened = true;
+    saveWaiting();
+  }
   const {sort, asc} = order("content");
   const query = "?hash=" + encodeURIComponent(hash) + "&sort=" + sort + "&asc=" + (asc ? 1 : 0);
   const opened = await load(api("api/offline/content" + query), {all: true, quiet, context: "content"});
+  if (opened) {
+    picker.offlineHash = hash;
+    savePicker({kind: "offline", hash});
+    $("picker").scrollIntoView({block: "nearest", behavior: "smooth"});
+  }
   updateWaiting();
-  if (opened) $("picker").scrollIntoView({block: "nearest", behavior: "smooth"});
+  return opened;
 }
 
 function closePicker() {
   picker.listing = null;
+  picker.offlineHash = "";
   picker.items = picker.rows = [];
   picker.selected.clear();
+  savePicker(null);
   $("picker").hidden = true;
   $("rows").replaceChildren();
 }
@@ -1002,7 +1202,15 @@ async function submit() {
       }
       return listing;
     });
-    if (await load(request, {all: kind.kind === "share", context})) $("message").hidden = true;
+    if (await load(request, {all: kind.kind === "share", context})) {
+      $("message").hidden = true;
+      picker.offlineHash = "";
+      if (picker.listing && picker.listing.kind === "drive" && picker.listing.cid) {
+        savePicker({kind: "drive", cid: String(picker.listing.cid), context});
+      } else {
+        savePicker(null);
+      }
+    }
     else if (kind.kind === "share" && !code) $("code").hidden = false;
   } catch (error) {
     say(error.message, false);
@@ -1016,8 +1224,25 @@ async function submit() {
 
 let tab = "nas";
 const TABS = ["nas", "recent", "cloud", "cloud-done"];
-function selectTab(name) {
+function saveTab(name) {
+  try {
+    sessionStorage.setItem("115-tab", name);
+  } catch (error) {
+    // Ignore unavailable storage.
+  }
+  try {
+    const want = "#" + name;
+    if (location.hash !== want) history.replaceState(null, "", want);
+  } catch (error) {
+    // Ignore restricted history API.
+  }
+}
+
+function selectTab(name, persist = true, kick = true) {
+  if (!TABS.includes(name)) name = "nas";
+  const switched = tab !== name;
   tab = name;
+  if (persist) saveTab(name);
   picked.clear();
   for (const which of TABS) {
     $("tab-" + which).setAttribute("aria-selected", String(which === name));
@@ -1025,8 +1250,45 @@ function selectTab(name) {
   }
   $("nas-note").hidden = name !== "nas" || transfers.live ||
     !transfers.items.some((item) => RUNNING.has(item.state) || item.state === "paused");
+  const inCloudTab = name === "cloud" || name === "cloud-done";
+  $("cloud-bar").hidden = !inCloudTab;
+  if (inCloudTab) {
+    $("cloud-q").placeholder = name === "cloud-done" ? "在已完成的云下载中搜索名称或哈希…" : "在全部云下载任务中搜索名称或哈希…";
+  }
+  updateNasDoneHint();
+  if (switched && cloudSearch.q && (name === "cloud" || name === "cloud-done")) {
+    const targetState = name === "cloud-done" ? "done" : "all";
+    if (cloudSearch.state !== targetState) {
+      runCloudSearch(cloudSearch.q, false);
+      return;
+    }
+  }
   redraw();
-  if (name.startsWith("cloud")) kickCloud();
+  if (kick && name.startsWith("cloud") && typeof kickCloud === "function") kickCloud();
+}
+
+function restoreSession() {
+  loadWaiting();
+  updateWaiting();
+  let savedTab = (location.hash || "").replace(/^#/, "");
+  if (!TABS.includes(savedTab)) {
+    try {
+      savedTab = sessionStorage.getItem("115-tab") || "";
+    } catch (error) {
+      savedTab = "";
+    }
+  }
+  if (TABS.includes(savedTab) && savedTab !== tab) selectTab(savedTab, true, false);
+  try {
+    const savedPicker = JSON.parse(sessionStorage.getItem("115-picker") || "null");
+    if (savedPicker && savedPicker.kind === "offline" && savedPicker.hash) {
+      openOffline(String(savedPicker.hash), true);
+    } else if (savedPicker && savedPicker.kind === "drive" && savedPicker.cid) {
+      browseDrive(String(savedPicker.cid), savedPicker.context === "content" ? "content" : "browse");
+    }
+  } catch (error) {
+    // Ignore unreadable picker state.
+  }
 }
 
 // Polls again after each response; hidden tabs stop polling until shown again.
@@ -1105,8 +1367,40 @@ $("bulk-all").addEventListener("change", () => {
   redraw();
 });
 $("bulk-delete").addEventListener("click", () => (tab === "recent" ? deleteNas([...picked]) : deleteTasks([...picked])));
-$("cloud-more-btn").addEventListener("click", moreFailures);
-$("cloud-done-more-btn").addEventListener("click", () => loadOlder("done"));
+$("cloud-more-btn").addEventListener("click", () => (cloudSearch.q ? runCloudSearch(cloudSearch.q, true) : moreFailures()));
+$("cloud-done-more-btn").addEventListener("click", () => (cloudSearch.q ? runCloudSearch(cloudSearch.q, true) : loadOlder("done")));
+$("waiting-clear").addEventListener("click", () => {
+  waiting.clear();
+  saveWaiting();
+  updateWaiting();
+});
+$("nas-go-cloud-done").addEventListener("click", () => selectTab("cloud-done"));
+$("cloud-q").addEventListener("input", () => {
+  clearTimeout(cloudSearch.timer);
+  const value = $("cloud-q").value;
+  $("cloud-q-clear").hidden = !value.trim();
+  if (!value.trim()) {
+    runCloudSearch("", false);
+    return;
+  }
+  cloudSearch.timer = setTimeout(() => runCloudSearch(value, false), 280);
+});
+$("cloud-q").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    clearTimeout(cloudSearch.timer);
+    runCloudSearch($("cloud-q").value, false);
+  }
+});
+$("cloud-q-clear").addEventListener("click", () => {
+  clearTimeout(cloudSearch.timer);
+  $("cloud-q").value = "";
+  runCloudSearch("", false);
+});
+window.addEventListener("hashchange", () => {
+  const fromHash = (location.hash || "").replace(/^#/, "");
+  if (TABS.includes(fromHash) && fromHash !== tab) selectTab(fromHash, true);
+});
 $("confirm-ok").addEventListener("click", () => $("confirm").close("ok"));
 $("confirm-cancel").addEventListener("click", () => $("confirm").close());
 $("confirm").addEventListener("click", (event) => {
@@ -1283,6 +1577,7 @@ $("cli-dialog").addEventListener("click", (event) => {
 const kickStatus = every(refreshStatus, () => 15000);
 const kickTransfers = every(refreshTransfers, () => (transfers.active || Date.now() < boostUntil ? 2000 : 8000));
 const kickCloud = every(refreshCloud, () => (waiting.size ? 4000 : tab.startsWith("cloud") ? 20000 : 60000));
+restoreSession();
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
   kickStatus();

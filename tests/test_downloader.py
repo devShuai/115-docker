@@ -1273,6 +1273,11 @@ class ViewTests(unittest.TestCase):
             self.assertEqual((summary["active"], summary["progress"]), (0, None))
         for task in ({"status": 2, "percentDone": 0}, {"status": 1, "display_status": "finished"}):
             self.assertEqual(server.offline_view(task)["percent"], 100)
+        # Multi-file torrents that omit pick_code on the task row but provide file_id + name are still ready to pick.
+        self.assertTrue(server.offline_view({"status": 2, "file_id": "998877", "name": "pack", "file_category": "0"})["ready"])
+        self.assertFalse(server.offline_view({"status": 2, "file_id": "0", "name": "pack", "file_category": "0"})["ready"])
+        self.assertFalse(server.offline_view({"status": 2, "file_id": "998877", "name": "pack", "move": "0"})["ready"])
+        self.assertFalse(server.offline_view({"status": 2, "file_id": "998877", "name": "pack", "move": "-1"})["ready"])
 
     def test_running_progress_falls_back_to_bytes_without_claiming_completion(self):
         item = {"id": 1, "status": 0, "progress": 0, "received": "512MB", "total": "1GB"}
