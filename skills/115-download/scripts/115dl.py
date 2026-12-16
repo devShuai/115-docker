@@ -164,15 +164,18 @@ def show_play(data, _):
 
 
 def show_offline(data, _):
+    nas_labels = {"done": " [已下到 NAS]", "downloading": " [正在下到 NAS]", "none": " [未下到 NAS]"}
     for task in data.get("tasks") or []:
         extra = f" {task['percent']:.0f}%" if task.get("state") == "downloading" else ""
         ready = " [可选择内容]" if task.get("ready") else ""
-        print(f"  {task.get('state', ''):<12}{extra:<6} {task.get('hash', '')[:16]}  {task.get('name', '')}{ready}")
+        nas_tag = nas_labels.get(task.get("nas") or "", "")
+        print(f"  {task.get('state', ''):<12}{extra:<6} {task.get('hash', '')[:16]}  {task.get('name', '')}{nas_tag}{ready}")
     counts = data.get("counts")
     if counts:
         print(f"  进行中 {counts.get('running', 0)} · 失败 {counts.get('failed', 0)} · 已完成 {counts.get('done', 0)}")
     else:
-        print(f"  共 {data.get('count', 0)} 个任务")
+        suffix = "（可加 --page 继续翻页）" if data.get("partial") else ""
+        print(f"  共 {data.get('count', 0)} 个任务{suffix}")
 
 
 def show_transfers(data, _):
@@ -256,7 +259,7 @@ def run(args):
         body = _clean({"links": "\n".join(args.links), "to_nas": args.to_nas, "single_to_nas": args.single_to_nas})
         return api.request("POST", "/api/offline", body), show_add
     if args.command == "offline":
-        query = {"state": args.state, "page": args.page, "q": args.q}
+        query = {"state": args.state, "page": args.page, "q": args.q, "nas": args.nas}
         return api.request("GET", "/api/offline", query=query), show_offline
     if args.command == "content":
         return api.request("GET", "/api/offline/content",
@@ -361,6 +364,7 @@ def build_parser():
                          help="默认 recent：进行中、失败、已完成各取最新一页")
     offline.add_argument("--page", type=int, help="翻页，用于 running/failed/done/all")
     offline.add_argument("--q", help="按名字搜索任务（不区分大小写），每页 30 个")
+    offline.add_argument("--nas", choices=("all", "missing", "done"), help="筛选未下到 NAS（missing）或已下到 NAS（done）的任务")
     content = sub.add_parser("content", help="云下载完成后的内容")
     content.add_argument("hash")
     _sorting(content)

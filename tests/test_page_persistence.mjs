@@ -30,21 +30,31 @@ function page({local = {}, session = {}, hash = '', api} = {}) {
       if (typeof url === 'string' && url.startsWith('#')) location.hash = url;
     },
   };
+  const segButtons = ['all', 'missing', 'done'].map((nas) => ({
+    dataset: {nas},
+    pressed: nas === 'all' ? 'true' : 'false',
+    setAttribute(k, v) { if (k === 'aria-pressed') this.pressed = String(v); },
+  }));
   const context = vm.createContext({
     localStorage,
     sessionStorage,
     location,
     history,
     calls: [],
-    openedOffline: [],
-    browsedDrive: [],
     said: [],
     waitingViews: [],
     cloudViews: [],
     cloudDoneViews: [],
+    segButtons,
     RUNNING: new Set(['downloading', 'verifying', 'waiting']),
     TABS: ['nas', 'recent', 'cloud', 'cloud-done'],
     AUTO: {'等待云下载完成': '完成后自动下载到 NAS', '已开始下载到 NAS': '已自动下载到 NAS', '云下载失败': '未能自动下载'},
+    NAS_BADGES: {
+      none: {kind: 'missing', text: '未下到 NAS'},
+      downloading: {kind: 'downloading', text: '正在下到 NAS'},
+      done: {kind: 'done', text: '已下到 NAS'},
+      unknown: {kind: 'unknown', text: '检查中…'},
+    },
     FAILED_SECONDS: 7 * 86400,
     WAITING_TTL: 24 * 3600 * 1000,
     size: (n) => n + ' B',
@@ -59,10 +69,11 @@ function page({local = {}, session = {}, hash = '', api} = {}) {
           checked: false,
           textContent: '',
           placeholder: '',
-          value: '',
+          value: id === 'picker-nas' ? 'all' : '',
           attrs: new Map(),
           setAttribute(k, v) { this.attrs.set(k, String(v)); },
           getAttribute(k) { return this.attrs.get(k) || null; },
+          querySelectorAll() { return id === 'cloud-nas-filter' ? segButtons : []; },
           scrollIntoView() {},
           replaceChildren() {},
         });
@@ -102,16 +113,18 @@ function page({local = {}, session = {}, hash = '', api} = {}) {
     let cloud = [], cloudCounts = {}, cloudLoaded = false, oldFailures = false;
     const waiting = new Map(), picked = new Set(), pickable = {};
     const older = {failed: {page: 1, tasks: [], end: false}, done: {page: 1, tasks: [], end: false}};
-    const cloudSearch = {q: '', state: '', page: 1, count: 0, tasks: [], busy: false, seq: 0, timer: 0};
+    const cloudSearch = {q: '', nas: 'all', state: '', page: 1, count: 0, hasMore: false, partial: false,
+                         tasks: [], busy: false, seq: 0, timer: 0};
     const picker = {listing: null, items: [], rows: [], selected: new Set(), busy: false, context: 'browse', offlineHash: ''};
   ` + [
-    'saveWaiting', 'loadWaiting', 'updateNasDoneHint', 'cloudRow', 'cloudLists',
-    'renderCloud', 'runCloudSearch', 'updateWaiting', 'savePicker', 'openOffline',
-    'browseDrive', 'closePicker', 'fetchItems', 'saveTab', 'selectTab', 'restoreSession',
+    'saveWaiting', 'loadWaiting', 'updateNasDoneHint', 'nasBadgeFor', 'renderCloudFilterButtons',
+    'cloudRow', 'cloudLists', 'isCloudQueryActive', 'renderCloud', 'setCloudNasFilter',
+    'runCloudSearch', 'updateWaiting', 'savePicker', 'openOffline', 'browseDrive',
+    'closePicker', 'fetchItems', 'saveTab', 'selectTab', 'restoreSession', 'renderMore', 'applyFilter',
   ].map(extract).join('\n'), context);
   const run = (code) => vm.runInContext(code, context);
   const get = (code) => JSON.parse(run('JSON.stringify(' + code + ')'));
-  return {context, elements, localStorage, sessionStorage, location, run, get};
+  return {context, elements, localStorage, sessionStorage, location, segButtons, run, get};
 }
 
 test('finished cloud task survives page refresh in #waiting and #picker until downloaded to NAS', async () => {
@@ -120,7 +133,7 @@ test('finished cloud task survives page refresh in #waiting and #picker until do
   });
   first.run(`
     waiting.set('h_pack', {name: 'archive-pack', auto: false, autoSingle: true, since: Date.now(), opened: false, done: false});
-    cloud = [{hash: 'h_pack', name: 'archive-pack', state: 'done', ready: true, folder: true, size: 1024}];
+    cloud = [{hash: 'h_pack', name: 'archive-pack', state: 'done', ready: true, folder: true, size: 1024, nas: 'none'}];
     cloudCounts = {done: 12};
     updateWaiting();
   `);
@@ -128,6 +141,8 @@ test('finished cloud task survives page refresh in #waiting and #picker until do
   assert.equal(first.elements.get('waiting').hidden, false, 'finished multi-file task stays visible in #waiting');
   assert.match(first.elements.get('waiting-head').textContent, /云下载已完成/);
   assert.equal(first.context.waitingViews[0].action.label, '选文件下到 NAS');
+  assert.equal(first.context.waitingViews[0].action.primary, true);
+  assert.deepEqual(first.context.waitingViews[0].nasBadge, {kind: 'missing', text: '未下到 NAS'});
   assert.equal(JSON.parse(first.sessionStorage.getItem('115-picker')).hash, 'h_pack');
 
   // Simulate full browser page refresh (F5): fresh VM reading saved localStorage + sessionStorage + location.hash
@@ -158,15 +173,16 @@ test('finished cloud task survives page refresh in #waiting and #picker until do
   assert.equal(reloaded.run('tab'), 'nas');
 });
 
-test('empty NAS queue hints where finished cloud tasks live and cloud search queries done/all lists', async () => {
-  const {context, elements, run} = page({
+test('NAS badges, server-side missing/done filter, search composition and picker filter work end to end', async () => {
+  const {context, elements, segButtons, sessionStorage, run} = page({
     api: async (path) => {
       context.calls.push([path]);
       return {
         count: 2,
+        has_more: false,
         tasks: [
-          {hash: 'h1', name: 'doc-1.zip', state: 'done', ready: true, folder: false, size: 500},
-          {hash: 'h2', name: 'folder-2', state: 'done', ready: true, folder: true, size: 900},
+          {hash: 'h1', name: 'doc-1.zip', state: 'done', ready: true, folder: false, size: 500, nas: 'none'},
+          {hash: 'h2', name: 'folder-2', state: 'done', ready: true, folder: true, size: 900, nas: 'done'},
         ],
       };
     },
@@ -179,13 +195,35 @@ test('empty NAS queue hints where finished cloud tasks live and cloud search que
   run("selectTab('cloud-done');");
   assert.equal(elements.get('nas-done-hint').hidden, true);
   assert.equal(elements.get('cloud-bar').hidden, false);
+  assert.equal(elements.get('cloud-nas-filter').hidden, false);
+
+  run("setCloudNasFilter('missing');");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(context.calls.at(-1)[0], 'api/offline?state=done&page=1&nas=missing');
+  assert.equal(sessionStorage.getItem('115-nas-filter'), 'missing');
+  assert.equal(segButtons[1].pressed, 'true');
+  assert.deepEqual(context.cloudDoneViews[0].nasBadge, {kind: 'missing', text: '未下到 NAS'});
+  assert.equal(context.cloudDoneViews[0].action.label, '下到 NAS');
+  assert.equal(context.cloudDoneViews[0].action.primary, true);
+  assert.deepEqual(context.cloudDoneViews[1].nasBadge, {kind: 'done', text: '已下到 NAS'});
+  assert.equal(context.cloudDoneViews[1].action.label, '重新选文件');
+  assert.equal(context.cloudDoneViews[1].action.primary, false);
 
   await run("runCloudSearch('archive', false)");
-  assert.equal(context.calls.at(-1)[0], 'api/offline?state=done&page=1&q=archive');
+  assert.equal(context.calls.at(-1)[0], 'api/offline?state=done&page=1&q=archive&nas=missing');
   assert.equal(elements.get('cloud-q-meta').textContent, '找到 2 个');
-  assert.equal(context.cloudDoneViews[0].action.label, '下到 NAS');
-  assert.equal(context.cloudDoneViews[1].action.label, '选文件下到 NAS');
 
+  run("setCloudNasFilter('all');");
   await run("runCloudSearch('', false)");
   assert.equal(elements.get('cloud-q-meta').textContent, '');
+
+  // Picker NAS filter hides already-downloaded items when 'missing' is selected
+  run(`
+    picker.listing = {kind: 'drive', count: 2, truncated: false};
+    picker.items = [{id: '1', name: 'ep1.mkv', nas: 'done'}, {id: '2', name: 'ep2.mkv', nas: 'none'}];
+    picker.rows = [{row: {hidden: false}}, {row: {hidden: false}}];
+    $('picker-nas').value = 'missing';
+    applyFilter();
+  `);
+  assert.deepEqual([run('picker.rows[0].row.hidden'), run('picker.rows[1].row.hidden')], [true, false]);
 });

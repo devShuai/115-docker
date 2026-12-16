@@ -58,6 +58,11 @@
     <section id="picker" class="panel picker" aria-label="选择要下载的内容" hidden>
       <div class="picker-head">
         <nav id="crumbs" class="crumbs" aria-label="位置"></nav>
+        <select id="picker-nas" class="nas-select" aria-label="按是否已下载到 NAS 筛选">
+          <option value="all">全部状态</option>
+          <option value="missing">未下到 NAS</option>
+          <option value="done">已下到 NAS</option>
+        </select>
         <input id="filter" class="filter" type="search" placeholder="筛选文件名" aria-label="筛选文件名">
         <select id="sort" class="sort-select" aria-label="排序">
           <option value="time:0">完成时间 新→旧</option>
@@ -105,6 +110,11 @@
         <button id="tab-cloud-done" class="tab" type="button" role="tab" aria-selected="false" aria-controls="cloud-done">云下载完成<span id="count-cloud-done" class="count subtle"></span></button>
       </div>
       <div id="cloud-bar" class="cloud-bar" hidden>
+        <div id="cloud-nas-filter" class="seg" role="group" aria-label="按是否已下载到 NAS 筛选">
+          <button type="button" class="seg-btn" data-nas="all" aria-pressed="true">全部</button>
+          <button type="button" class="seg-btn" data-nas="missing" aria-pressed="false">未下到 NAS</button>
+          <button type="button" class="seg-btn" data-nas="done" aria-pressed="false">已下到 NAS</button>
+        </div>
         <input id="cloud-q" class="filter cloud-q" type="search" placeholder="搜索云下载任务名或哈希…" aria-label="搜索云下载任务">
         <span id="cloud-q-meta" class="cloud-q-meta"></span>
         <button id="cloud-q-clear" class="btn ghost" type="button" hidden>清除</button>

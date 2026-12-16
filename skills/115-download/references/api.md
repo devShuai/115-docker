@@ -194,7 +194,7 @@ CLI：`python3 "$SKILL_DIR/scripts/115dl.py" --no-input --json inspect '/电影'
 
 - count / offset / truncated：目录总项数、本页起始位置、是否有下一页；下一页 offset = 当前 offset + items.length
 
-- items[]：id、name、is_dir、size（字节；文件夹为 0）、time（Unix 秒）、cid（仅文件夹有值）
+- items[]：id、name、is_dir、size（字节；文件夹为 0）、time（Unix 秒）、cid（仅文件夹有值）、nas（done/downloading/none/unknown）
 
 - items[].pc / sc：网盘下载 pick code / 分享文件或目录 ID；下载时 name 映射为 n
 
@@ -214,7 +214,7 @@ CLI：`python3 "$SKILL_DIR/scripts/115dl.py" --no-input --json browse --cid 0 --
 
 参数：
 
-- kind (body, 可选)：drive（默认）或 share；{"type": "string", "enum": ["drive", "share"], "default": "drive"}
+- kind (body, 可选)：drive（默认）、share 或 nas（批量查目录是否已下到 NAS）；{"type": "string", "enum": ["drive", "share", "nas"], "default": "drive"}
 
 - cid (body, 可选)：目录 ID，网盘根为 0；{"type": "string", "pattern": "^[0-9]{0,32}$", "description": "网盘根为 0；分享根为留空或省略，子目录用列表中的 cid"}
 
@@ -227,6 +227,8 @@ CLI：`python3 "$SKILL_DIR/scripts/115dl.py" --no-input --json browse --cid 0 --
 - sort (body, 可选)：time|name|size；{"type": "string", "enum": ["time", "name", "size"], "default": "time"}
 
 - asc (body, 可选)：true 升序；{"type": "boolean", "description": "省略时 time/size 降序，name 升序；分享目录不支持此排序"}
+
+- folders (body, 可选)：kind=nas 时传目录列表 [{cid, name}]（1–50 项）；{"type": "array", "minItems": 1, "maxItems": 50, "description": "kind=nas 时传入 [{cid, name}] 或目录 ID 数组"}
 
 请求：`POST /api/browse`
 
@@ -275,7 +277,7 @@ CLI：`python3 "$SKILL_DIR/scripts/115dl.py" --no-input --json browse --cid 0 --
 
 - count / offset / truncated：目录总项数、本页起始位置、是否有下一页；下一页 offset = 当前 offset + items.length
 
-- items[]：id、name、is_dir、size（字节；文件夹为 0）、time（Unix 秒）、cid（仅文件夹有值）
+- items[]：id、name、is_dir、size（字节；文件夹为 0）、time（Unix 秒）、cid（仅文件夹有值）、nas（done/downloading/none/unknown）
 
 - items[].pc / sc：网盘下载 pick code / 分享文件或目录 ID；下载时 name 映射为 n
 
@@ -348,6 +350,8 @@ CLI：`python3 "$SKILL_DIR/scripts/115dl.py" --no-input --json offline`
 
 - q (query, 可选)：按名字搜索任务（不区分大小写），每页 30 个；{"type": "string", "maxLength": 100, "description": "非空时搜索 state 对应列表里的全部任务（省略或 recent 时搜索全部任务）：名字包含 q（不区分大小写）或 info_hash 等于 q 的任务，按添加时间从新到旧，每页 30 个"}
 
+- nas (query, 可选)：筛选已完成的云下载任务：missing（未下到 NAS）|done（已下到 NAS）|all；{"type": "string", "enum": ["all", "missing", "done"], "description": "按是否已下载到 NAS 筛选已完成任务；文件夹以其内部最大文件是否已在 NAS 为准"}
+
 请求：`GET /api/offline?state=recent`
 
 200 返回示例（示意数据）：
@@ -376,13 +380,15 @@ CLI：`python3 "$SKILL_DIR/scripts/115dl.py" --no-input --json offline`
 
 - tasks[].percent / size / speed / left：进度 0–100 / 字节 / 字节每秒 / 剩余秒
 
-- tasks[].added / folder / ready / auto：上游时间 / 是否文件夹 / 可否下载 / 自动下载中文状态（可省略）
+- tasks[].added / folder / ready / auto / nas：上游时间 / 是否文件夹 / 可否下载 / 自动下载中文状态 / NAS 状态（done/downloading/none，仅已完成任务）
 
-- count：所选列表的上游任务总数，用于 page 翻页；recent 为三类之和；搜索时为匹配的任务数
+- count：所选列表的上游任务总数，用于 page 翻页；recent 为三类之和；搜索或 nas 筛选时为已匹配数
 
 - counts：仅 recent：{running, failed, done} 各类任务总数
 
 - q：仅搜索时：实际搜索的关键词
+
+- nas / has_more：仅传 nas 筛选时：筛选值（missing/done）与是否还有下一页
 
 ## POST /api/offline — 把链接加入 115 云下载
 
@@ -489,7 +495,7 @@ CLI：`python3 "$SKILL_DIR/scripts/115dl.py" --no-input --json content 'aaaaaaaa
 
 - count / offset / truncated：目录总项数、本页起始位置、是否有下一页；下一页 offset = 当前 offset + items.length
 
-- items[]：id、name、is_dir、size（字节；文件夹为 0）、time（Unix 秒）、cid（仅文件夹有值）
+- items[]：id、name、is_dir、size（字节；文件夹为 0）、time（Unix 秒）、cid（仅文件夹有值）、nas（done/downloading/none/unknown）
 
 - items[].pc / sc：网盘下载 pick code / 分享文件或目录 ID；下载时 name 映射为 n
 

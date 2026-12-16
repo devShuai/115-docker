@@ -1,0 +1,261 @@
+import base64
+import http.client
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "runtime/downloader"))
+import auth  # noqa: E402
+import client  # noqa: E402
+import nas  # noqa: E402
+import server  # noqa: E402
+import session  # noqa: E402
+
+
+class FakeNasCloud:
+    def __init__(self, done_pages, folder_tops, listings=None):
+        self.done_pages = done_pages
+        self.folder_tops = folder_tops
+        self.listings = listings or {}
+        self.largest_calls = []
+        self.transfer_opened = 0
+
+    def offline_lists(self, pairs):
+        out = []
+        total = sum(len(p) for p in self.done_pages)
+        for stat, page in pairs:
+            if stat in (client.DONE, 0) and 1 <= page <= len(self.done_pages):
+                tasks = self.done_pages[page - 1]
+            else:
+                tasks = []
+            out.append({"state": True, "count": total, "page_count": len(self.done_pages), "tasks": tasks})
+        return out
+
+    def offline_tasks(self, page=1, stat=0):
+        return self.offline_lists([(stat, page)])[0]
+
+    def folder_largest(self, cids):
+        self.largest_calls.append(list(cids))
+        return {
+            str(cid): {"ok": True, "count": 1 if self.folder_tops.get(str(cid)) else 0, "top": self.folder_tops.get(str(cid))}
+            for cid in cids
+        }
+
+    def browse_drive(self, cid, offset=0, order=None):
+        return json.loads(json.dumps(self.listings.get(str(cid), {"kind": "drive", "cid": str(cid), "items": []})))
+
+    def delete_files(self, ids, pid=""):
+        return {"state": True}
+
+    def download(self, items):
+        return None
+
+    def ensure_transfer_page(self):
+        self.transfer_opened += 1
+        return self.transfer_opened == 1
+
+
+class DummyWatcher:
+    auto_single = True
+
+    def snapshot(self):
+        return []
+
+
+class NasTrackingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.profile = Path(self.tmp.name) / "profile"
+        self.downloads = Path(self.tmp.name) / "Downloads"
+        (self.profile / "Default").mkdir(parents=True)
+        self.downloads.mkdir(parents=True)
+
+        # Populate NAS disk:
+        # - pre_existing.mkv (5000 bytes) exists on disk without HistoryEx
+        # - main_feature.mkv (9000 bytes) is the largest file of folder 101 and exists on disk
+        # - promo.txt (20 bytes) is a tiny file of folder 102; folder 102's largest file (8000 bytes) is NOT on disk
+        # - active.mkv.115chrome_88_0 is currently downloading to NAS
+        (self.downloads / "pre_existing.mkv").write_bytes(b"a" * 5000)
+        (self.downloads / "main_feature.mkv").write_bytes(b"b" * 9000)
+        (self.downloads / "promo.txt").write_bytes(b"c" * 20)
+        (self.downloads / "active.mkv.115chrome_88_0").write_bytes(b"d" * 100)
+        by_pc_file = self.downloads / "renamed_on_disk.mp4"
+        by_pc_file.write_bytes(b"e" * 3000)
+
+        db = self.profile / "Default/HistoryEx"
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "CREATE TABLE downloads (id INTEGER PRIMARY KEY, target_path TEXT, current_path TEXT, "
+            "received_bytes INT, total_bytes INT, state INT, start_time INT, end_time INT)"
+        )
+        conn.execute("CREATE TABLE downloads_url_chains (id INT, chain_index INT, url TEXT)")
+        conn.execute("INSERT INTO downloads VALUES (1, ?, ?, 3000, 3000, 1, 10, 20)", (str(by_pc_file), str(by_pc_file)))
+        conn.execute("INSERT INTO downloads_url_chains VALUES (1, 0, 'https://115.com/file/pcexact123')")
+        conn.execute(
+            "INSERT INTO downloads VALUES (2, ?, ?, 100, 7000, 0, 30, 0)",
+            (str(self.downloads / "running_by_pc.mkv"), str(self.downloads / "running_by_pc.mkv.crdownload")),
+        )
+        conn.execute("INSERT INTO downloads_url_chains VALUES (2, 0, 'https://115.com/file/pcrunning9')")
+        conn.commit()
+        conn.close()
+
+    def test_single_file_and_folder_largest_file_rules_and_persistent_cache(self):
+        done_pages = [[
+            # 1. Single file matched by HistoryEx pick_code even with different filename
+            {"info_hash": "h1" * 20, "name": "original.mp4", "status": 2, "pick_code": "pcexact123",
+             "file_category": "1", "size": 3000, "add_time": 106},
+            # 2. Single file matched by pre-existing NAS disk filename + size
+            {"info_hash": "h2" * 20, "name": "pre_existing.mkv", "status": 2, "pick_code": "pcother1",
+             "file_category": "1", "size": 5000, "add_time": 105},
+            # 3. Single file not on NAS
+            {"info_hash": "h3" * 20, "name": "missing_single.mkv", "status": 2, "pick_code": "pcmiss1",
+             "file_category": "1", "size": 4000, "add_time": 104},
+            # 4. Folder 101 whose largest file (main_feature.mkv, 9000B) IS on NAS -> treated as done
+            {"info_hash": "h4" * 20, "name": "Folder-Done", "status": 2, "pick_code": "pcf101",
+             "file_category": "0", "file_id": "101", "size": 9500, "add_time": 103},
+            # 5. Folder 102 where only tiny promo.txt is on NAS, largest file (big_miss.mkv, 8000B) is NOT -> none
+            {"info_hash": "h5" * 20, "name": "Folder-Missing", "status": 2, "pick_code": "pcf102",
+             "file_category": "0", "file_id": "102", "size": 8020, "add_time": 102},
+            # 6. Folder 103 whose largest file is currently downloading -> downloading
+            {"info_hash": "h6" * 20, "name": "Folder-Running", "status": 2, "pick_code": "pcf103",
+             "file_category": "0", "file_id": "103", "size": 7000, "add_time": 101},
+        ]]
+        folder_tops = {
+            "101": {"pc": "pcfeat101", "n": "main_feature.mkv", "s": 9000},
+            "102": {"pc": "pcbig102", "n": "big_miss.mkv", "s": 8000},
+            "103": {"pc": "pcrunning9", "n": "running_by_pc.mkv", "s": 7000},
+        }
+        listings = {
+            "500": {
+                "kind": "drive",
+                "cid": "500",
+                "items": [
+                    {"id": "101", "name": "Folder-Done", "pc": "pcf101", "is_dir": True, "size": 0, "time": 1, "cid": "101"},
+                    {"id": "102", "name": "Folder-Missing", "pc": "pcf102", "is_dir": True, "size": 0, "time": 1, "cid": "102"},
+                    {"id": "901", "name": "active.mkv", "pc": "pcact", "is_dir": False, "size": 2000, "time": 1, "cid": ""},
+                ],
+            }
+        }
+        cloud = FakeNasCloud(done_pages, folder_tops, listings)
+        app = server.App(cloud, DummyWatcher(), "115", auth.encode("Check123"), str(self.profile), download_root=self.downloads)
+        httpd = server.ThreadingHTTPServer(("127.0.0.1", 0), server.handler_for(app))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        hdr = {
+            "Authorization": "Basic " + base64.b64encode(b"115:Check123").decode(),
+            "Content-Type": "application/json",
+        }
+
+        def get(path):
+            c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+            try:
+                c.request("GET", path, headers=hdr)
+                r = c.getresponse()
+                return r.status, json.loads(r.read().decode())
+            finally:
+                c.close()
+
+        def post(path, body):
+            c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+            try:
+                c.request("POST", path, json.dumps(body), headers=hdr)
+                r = c.getresponse()
+                return r.status, json.loads(r.read().decode())
+            finally:
+                c.close()
+
+        status, all_done = get("/api/offline?state=done&page=1")
+        self.assertEqual(status, 200)
+        by_name = {t["name"]: t["nas"] for t in all_done["tasks"]}
+        self.assertEqual(by_name, {
+            "original.mp4": "done",
+            "pre_existing.mkv": "done",
+            "missing_single.mkv": "none",
+            "Folder-Done": "done",
+            "Folder-Missing": "none",
+            "Folder-Running": "downloading",
+        })
+        self.assertEqual(len(cloud.largest_calls), 1, "resolved all 3 folders in one batch call")
+        self.assertTrue((self.profile / "115-folder-max.json").is_file(), "folder largest files persisted to disk")
+
+        # Server-side filtering: nas=missing returns non-done tasks (missing_single, Folder-Missing, Folder-Running)
+        status, missing = get("/api/offline?state=done&nas=missing")
+        self.assertEqual(status, 200)
+        self.assertEqual([t["name"] for t in missing["tasks"]], ["missing_single.mkv", "Folder-Missing", "Folder-Running"])
+        self.assertEqual(len(cloud.largest_calls), 1, "cached folder largest-file metadata reused with zero extra 115 calls")
+
+        # Server-side filtering: nas=done + q=Folder returns only Folder-Done
+        status, done_filtered = get("/api/offline?state=done&nas=done&q=Folder")
+        self.assertEqual(status, 200)
+        self.assertEqual([t["name"] for t in done_filtered["tasks"]], ["Folder-Done"])
+
+        # Removing main_feature.mkv from NAS disk dynamically flips Folder-Done to 'none' without re-querying 115!
+        (self.downloads / "main_feature.mkv").unlink()
+        app.nas.invalidate()
+        status, after_del = get("/api/offline?state=done&nas=done&q=Folder")
+        self.assertEqual((status, after_del["tasks"]), (200, []))
+        self.assertEqual(len(cloud.largest_calls), 1)
+
+        # Drive browse annotates folders & active partial downloads, and POST /api/download opens transfer tab
+        status, browsed = post("/api/browse", {"kind": "drive", "cid": "500"})
+        self.assertEqual(status, 200)
+        self.assertEqual({it["name"]: it["nas"] for it in browsed["items"]}, {
+            "Folder-Done": "none",
+            "Folder-Missing": "none",
+            "active.mkv": "downloading",
+        })
+        status, batch_nas = post("/api/browse", {"kind": "nas", "folders": [{"cid": "102", "name": "Folder-Missing"}]})
+        self.assertEqual((status, batch_nas), (200, {"kind": "nas", "folders": {"102": "none"}}))
+
+        self.assertEqual(post("/api/download", {"items": [{"n": "a.mkv", "pc": "pca1", "is_dir": False}]})[0], 200)
+        self.assertEqual(cloud.transfer_opened, 1)
+        self.assertEqual(get("/api/offline?nas=invalid")[0], 400)
+
+    def test_session_keeper_opens_transfer_page_on_startup_once_logged_in(self):
+        pages = []
+        created = []
+
+        class StubCloud:
+            def _pages(self):
+                return pages
+
+            def _json(self, path):
+                return {"webSocketDebuggerUrl": "ws://b"}
+
+            def connect(self, url):
+                class Conn:
+                    def call(self, method, params=None):
+                        if method == "Storage.getCookies":
+                            return {"cookies": [
+                                {"name": k, "value": "v", "domain": ".115.com"} for k in ("CID", "SEID", "UID")
+                            ]}
+                        if method == "Target.createTarget":
+                            created.append(params)
+                            pages.append({"type": "page", "url": params["url"], "webSocketDebuggerUrl": "ws://tf"})
+                            return {"targetId": "tf"}
+                        return {}
+
+                    def close(self):
+                        pass
+
+                return Conn()
+
+            ensure_transfer_page = client.Cloud115.ensure_transfer_page
+
+        keeper = session.SessionKeeper(StubCloud(), self.profile / "115-session.json", log=lambda *a, **k: None)
+        keeper.tick()
+        self.assertEqual(created, [{"url": client.TRANSFER_PAGE, "background": True}])
+        keeper.tick()
+        self.assertEqual(len(created), 1, "already open transfer page is not duplicated")
+
+
+if __name__ == "__main__":
+    unittest.main()

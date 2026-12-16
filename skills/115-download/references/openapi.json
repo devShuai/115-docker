@@ -615,7 +615,7 @@
         "description": "此接口只识别/浏览，不发起下载。普通链接返回 {kind:links,links:[...] }；分享返回 kind=share。",
         "responses": {
           "200": {
-            "description": "kind: drive 或 share；inspect 对普通下载链接返回 links; cid / path / title: 当前目录 ID、网盘面包屑 [{cid,name}]、分享标题（视类型提供）; count / offset / truncated: 目录总项数、本页起始位置、是否有下一页；下一页 offset = 当前 offset + items.length; items[]: id、name、is_dir、size（字节；文件夹为 0）、time（Unix 秒）、cid（仅文件夹有值）; items[].pc / sc: 网盘下载 pick code / 分享文件或目录 ID；下载时 name 映射为 n; sort / asc: 网盘排序方式和方向；分享列表不提供这两个字段，也不应用排序参数; folder / focus / result: 按路径浏览时可含 folder 下载项、focus 文件名；离线内容可含 result 整项下载数据; share: 分享列表附带 {url,receive_code}，供后续下载调用; links: kind=links 时的已验证、去重链接数组",
+            "description": "kind: drive 或 share；inspect 对普通下载链接返回 links; cid / path / title: 当前目录 ID、网盘面包屑 [{cid,name}]、分享标题（视类型提供）; count / offset / truncated: 目录总项数、本页起始位置、是否有下一页；下一页 offset = 当前 offset + items.length; items[]: id、name、is_dir、size（字节；文件夹为 0）、time（Unix 秒）、cid（仅文件夹有值）、nas（done/downloading/none/unknown）; items[].pc / sc: 网盘下载 pick code / 分享文件或目录 ID；下载时 name 映射为 n; sort / asc: 网盘排序方式和方向；分享列表不提供这两个字段，也不应用排序参数; folder / focus / result: 按路径浏览时可含 folder 下载项、focus 文件名；离线内容可含 result 整项下载数据; share: 分享列表附带 {url,receive_code}，供后续下载调用; links: kind=links 时的已验证、去重链接数组",
             "content": {
               "application/json": {
                 "schema": {
@@ -1159,7 +1159,7 @@
         "description": "kind=share 必须提供 url；分享根目录省略 cid，子目录使用 items[].cid。固定分页大小由上游决定。",
         "responses": {
           "200": {
-            "description": "kind: drive 或 share；inspect 对普通下载链接返回 links; cid / path / title: 当前目录 ID、网盘面包屑 [{cid,name}]、分享标题（视类型提供）; count / offset / truncated: 目录总项数、本页起始位置、是否有下一页；下一页 offset = 当前 offset + items.length; items[]: id、name、is_dir、size（字节；文件夹为 0）、time（Unix 秒）、cid（仅文件夹有值）; items[].pc / sc: 网盘下载 pick code / 分享文件或目录 ID；下载时 name 映射为 n; sort / asc: 网盘排序方式和方向；分享列表不提供这两个字段，也不应用排序参数; folder / focus / result: 按路径浏览时可含 folder 下载项、focus 文件名；离线内容可含 result 整项下载数据; share: 分享列表附带 {url,receive_code}，供后续下载调用",
+            "description": "kind: drive 或 share；inspect 对普通下载链接返回 links; cid / path / title: 当前目录 ID、网盘面包屑 [{cid,name}]、分享标题（视类型提供）; count / offset / truncated: 目录总项数、本页起始位置、是否有下一页；下一页 offset = 当前 offset + items.length; items[]: id、name、is_dir、size（字节；文件夹为 0）、time（Unix 秒）、cid（仅文件夹有值）、nas（done/downloading/none/unknown）; items[].pc / sc: 网盘下载 pick code / 分享文件或目录 ID；下载时 name 映射为 n; sort / asc: 网盘排序方式和方向；分享列表不提供这两个字段，也不应用排序参数; folder / focus / result: 按路径浏览时可含 folder 下载项、focus 文件名；离线内容可含 result 整项下载数据; share: 分享列表附带 {url,receive_code}，供后续下载调用",
             "content": {
               "application/json": {
                 "schema": {
@@ -1641,7 +1641,8 @@
                     "type": "string",
                     "enum": [
                       "drive",
-                      "share"
+                      "share",
+                      "nas"
                     ],
                     "default": "drive"
                   },
@@ -1676,6 +1677,12 @@
                   "asc": {
                     "type": "boolean",
                     "description": "省略时 time/size 降序，name 升序；分享目录不支持此排序"
+                  },
+                  "folders": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "description": "kind=nas 时传入 [{cid, name}] 或目录 ID 数组"
                   }
                 },
                 "allOf": [
@@ -2080,7 +2087,7 @@
         "description": "默认 recent 按添加时间从新到旧，新提交的任务无论进行中、失败还是已完成都在其中；翻看更早的任务用 state + page。云端完成不代表 NAS 已完成。使用 hash 查询内容，ready=true 后再下载。q 非空时在服务端读取整个列表后筛选，count 为匹配数；读取结果保留一分钟，添加或删除任务后重新读取。",
         "responses": {
           "200": {
-            "description": "tasks[]: hash、name、status（中文）、state（failed/waiting/downloading/done）、text; tasks[].percent / size / speed / left: 进度 0–100 / 字节 / 字节每秒 / 剩余秒; tasks[].added / folder / ready / auto: 上游时间 / 是否文件夹 / 可否下载 / 自动下载中文状态（可省略）; count: 所选列表的上游任务总数，用于 page 翻页；recent 为三类之和；搜索时为匹配的任务数; counts: 仅 recent：{running, failed, done} 各类任务总数; q: 仅搜索时：实际搜索的关键词",
+            "description": "tasks[]: hash、name、status（中文）、state（failed/waiting/downloading/done）、text; tasks[].percent / size / speed / left: 进度 0–100 / 字节 / 字节每秒 / 剩余秒; tasks[].added / folder / ready / auto / nas: 上游时间 / 是否文件夹 / 可否下载 / 自动下载中文状态 / NAS 状态（done/downloading/none，仅已完成任务）; count: 所选列表的上游任务总数，用于 page 翻页；recent 为三类之和；搜索或 nas 筛选时为已匹配数; counts: 仅 recent：{running, failed, done} 各类任务总数; q: 仅搜索时：实际搜索的关键词; nas / has_more: 仅传 nas 筛选时：筛选值（missing/done）与是否还有下一页",
             "content": {
               "application/json": {
                 "schema": {
@@ -2459,6 +2466,21 @@
               "maxLength": 100,
               "description": "非空时搜索 state 对应列表里的全部任务（省略或 recent 时搜索全部任务）：名字包含 q（不区分大小写）或 info_hash 等于 q 的任务，按添加时间从新到旧，每页 30 个"
             }
+          },
+          {
+            "name": "nas",
+            "in": "query",
+            "required": false,
+            "description": "筛选已完成的云下载任务：missing（未下到 NAS）|done（已下到 NAS）|all",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "all",
+                "missing",
+                "done"
+              ],
+              "description": "按是否已下载到 NAS 筛选已完成任务；文件夹以其内部最大文件是否已在 NAS 为准"
+            }
           }
         ]
       },
@@ -2816,7 +2838,7 @@
         "description": "hash 来自 offline；任务需完成并已搬入网盘。接口搜索最近任务，找不到或未就绪返回 400。",
         "responses": {
           "200": {
-            "description": "kind: drive 或 share；inspect 对普通下载链接返回 links; cid / path / title: 当前目录 ID、网盘面包屑 [{cid,name}]、分享标题（视类型提供）; count / offset / truncated: 目录总项数、本页起始位置、是否有下一页；下一页 offset = 当前 offset + items.length; items[]: id、name、is_dir、size（字节；文件夹为 0）、time（Unix 秒）、cid（仅文件夹有值）; items[].pc / sc: 网盘下载 pick code / 分享文件或目录 ID；下载时 name 映射为 n; sort / asc: 网盘排序方式和方向；分享列表不提供这两个字段，也不应用排序参数; folder / focus / result: 按路径浏览时可含 folder 下载项、focus 文件名；离线内容可含 result 整项下载数据; share: 分享列表附带 {url,receive_code}，供后续下载调用; task: 对应的 offline 任务，字段同 GET /api/offline tasks[]",
+            "description": "kind: drive 或 share；inspect 对普通下载链接返回 links; cid / path / title: 当前目录 ID、网盘面包屑 [{cid,name}]、分享标题（视类型提供）; count / offset / truncated: 目录总项数、本页起始位置、是否有下一页；下一页 offset = 当前 offset + items.length; items[]: id、name、is_dir、size（字节；文件夹为 0）、time（Unix 秒）、cid（仅文件夹有值）、nas（done/downloading/none/unknown）; items[].pc / sc: 网盘下载 pick code / 分享文件或目录 ID；下载时 name 映射为 n; sort / asc: 网盘排序方式和方向；分享列表不提供这两个字段，也不应用排序参数; folder / focus / result: 按路径浏览时可含 folder 下载项、focus 文件名；离线内容可含 result 整项下载数据; share: 分享列表附带 {url,receive_code}，供后续下载调用; task: 对应的 offline 任务，字段同 GET /api/offline tasks[]",
             "content": {
               "application/json": {
                 "schema": {

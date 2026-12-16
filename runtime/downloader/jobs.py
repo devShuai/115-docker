@@ -172,6 +172,11 @@ class Watcher:
                         dropped.add(key)
                     else:
                         self.cloud.download(chosen)
+                        if hasattr(self.cloud, "ensure_transfer_page"):
+                            try:
+                                self.cloud.ensure_transfer_page()
+                            except Exception:
+                                pass
                         updates[key] = dict(item, status=SENT, sent=int(now))
                         self.log(f"Offline task finished; NAS download started: {chosen[0]['n']}", flush=True)
         if updates or dropped:

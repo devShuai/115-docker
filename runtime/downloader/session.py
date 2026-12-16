@@ -130,6 +130,14 @@ class SessionKeeper:
                 except OSError:
                     pass
 
+    def _ensure_transfers(self):
+        if hasattr(self.cloud, "ensure_transfer_page"):
+            try:
+                if self.cloud.ensure_transfer_page():
+                    self.log("Opened 115 transfer list tab in the background.", flush=True)
+            except (client.BrowserUnavailable, OSError):
+                pass
+
     def tick(self):
         try:
             self.logged_in = self.save()
@@ -138,6 +146,7 @@ class SessionKeeper:
             return
         if self.logged_in:
             self.attempt_mtime, self.attempts = None, 0
+            self._ensure_transfers()
             return
         try:
             mtime = self.path.stat().st_mtime
@@ -150,7 +159,8 @@ class SessionKeeper:
             return
         self.attempts, self.last_attempt = self.attempts + 1, now
         try:
-            self.restore()
+            if self.restore():
+                self._ensure_transfers()
         except client.BrowserUnavailable:
             pass
 

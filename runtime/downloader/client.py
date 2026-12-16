@@ -214,6 +214,31 @@ FOLDER_VIDEOS = _page_function("""
   if (page.not_json) return {login: false};
   return {state: !!page.state, error: page.error || "", items: (page.data || []).filter(item => item.pc && item.fid)
     .map(item => ({pc: item.pc, name: item.n || "", size: Number(item.s) || 0, duration: Number(item.play_long) || 0}))};""")
+# Largest single file anywhere inside each folder (show_dir=0 flattens nested subdirectories, sorted by file_size desc).
+FOLDER_LARGEST = _page_function("""
+  if (!uid) return {login: false};
+  const folders = {};
+  const list = Array.isArray(args.cids) ? args.cids : [];
+  for (let start = 0; start < list.length; start += 8) {
+    const chunk = list.slice(start, start + 8);
+    const batch = await Promise.all(chunk.map(async cid => {
+      const query = new URLSearchParams({aid: "1", cid: String(cid), show_dir: "0", offset: "0", limit: "1",
+                                         format: "json", custom_order: "1", o: "file_size", asc: "0", fc_mix: "0", natsort: "0"});
+      const page = await getJSON("https://webapi.115.com/files?" + query);
+      if (!page || page.not_json) return [String(cid), {login: false}];
+      const top = (page.state && Array.isArray(page.data) && page.data[0]) || null;
+      return [String(cid), {
+        ok: !!page.state,
+        count: Number(page.count) || 0,
+        top: top && (top.pc || top.n) ? {pc: String(top.pc || ""), n: String(top.n || ""), s: Number(top.s) || 0} : null
+      }];
+    }));
+    for (const [cid, info] of batch) {
+      if (info.login === false) return {login: false};
+      folders[cid] = info;
+    }
+  }
+  return {state: true, folders};""")
 # Read-only: the browser's transfer list page (transfer-frame) keeps live state for each download.
 # _status: 0 downloading, 1 paused, 2 finished, 3 failed, 4 waiting.
 TRANSFERS = """async function () {
@@ -380,6 +405,16 @@ class Cloud115:
             raise RuntimeError(_message(result, "读取文件夹里的视频失败"))
         return result["items"]
 
+    def folder_largest(self, cids):
+        """Return {cid: {ok, count, top: {pc, n, s} | None}} for each folder cid."""
+        cleaned = list(dict.fromkeys(str(cid) for cid in cids if str(cid).isdigit() and str(cid) != "0"))
+        if not cleaned:
+            return {}
+        result = self._call(FOLDER_LARGEST, {"cids": cleaned})
+        if not result.get("state"):
+            raise RuntimeError(_message(result, "读取文件夹最大文件失败"))
+        return result.get("folders") or {}
+
     def add_offline(self, urls, folder=""):
         result = self._call(ADD_OFFLINE, {"urls": urls, "folder": folder})
         if not result.get("state"):
@@ -515,6 +550,17 @@ class Cloud115:
         self._call(SHARE_DOWNLOAD, {"items": items, "share_code": share_code,
                                     "receive_code": receive_code, "ref_url": page_url})
         return [item["n"] for item in items]
+
+    def ensure_transfer_page(self):
+        """Open the browser's transfer list in a background tab if it is not already open."""
+        if any(item.get("url", "").startswith(TRANSFER_PAGE) for item in self._pages()):
+            return False
+        browser = self.connect(self._json("/json/version")["webSocketDebuggerUrl"])
+        try:
+            browser.call("Target.createTarget", {"url": TRANSFER_PAGE, "background": True})
+        finally:
+            browser.close()
+        return True
 
     def transfers(self):
         """Live transfers from the browser's transfer list page, or None while that page is closed.

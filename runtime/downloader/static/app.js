@@ -126,11 +126,12 @@ function taskParts(node) {
   if (!node.firstChild) {
     const pick = h("input", {class: "pick", type: "checkbox", hidden: true});
     pick.addEventListener("change", () => node.pick && node.pick(pick.checked));
+    const nasBadge = h("span", {class: "nas-tag", hidden: true});
     const action = h("button", {class: "btn", type: "button", hidden: true});
     action.addEventListener("click", () => node.action && node.action());
     node.append(
       h("div", {class: "task-line"}, pick, h("span", {class: "icon"}), h("span", {class: "task-name"}),
-        h("span", {class: "task-pct"}), action),
+        nasBadge, h("span", {class: "task-pct"}), action),
       h("div", {class: "bar"}, h("span")),
       h("div", {class: "task-meta"}));
     // A tickable row ticks from anywhere on it, as the picker's rows do.
@@ -141,13 +142,13 @@ function taskParts(node) {
     });
   }
   const [line, bar, meta] = node.children;
-  const [pick, slot, name, right, action] = line.children;
-  return {pick, slot, name, right, action, bar, meta};
+  const [pick, slot, name, nasBadge, right, action] = line.children;
+  return {pick, slot, name, nasBadge, right, action, bar, meta};
 }
 
 // select: {on, toggle} makes the row tickable, {off: reason} shows why it cannot be;
 // gone: a finished download whose file left the NAS.
-function paint(node, {state, live, name, folder, right, bar, meta, action, select = null, gone = false}) {
+function paint(node, {state, live, name, folder, right, bar, meta, action, select = null, gone = false, nasBadge = null}) {
   const parts = taskParts(node);
   node.className = "task is-" + state + (live ? " live" : "") + (select ? " selectable" : "") +
     (select && select.on ? " on" : "") + (gone ? " gone" : "");
@@ -162,13 +163,21 @@ function paint(node, {state, live, name, folder, right, bar, meta, action, selec
   setIcon(parts.slot, name, folder);
   parts.name.textContent = name;
   parts.name.title = name;
+  parts.nasBadge.hidden = !nasBadge;
+  if (nasBadge) {
+    parts.nasBadge.className = "nas-tag " + nasBadge.kind;
+    parts.nasBadge.textContent = nasBadge.text;
+  }
   parts.right.textContent = right;
   parts.bar.hidden = bar === null;
   if (bar !== null) parts.bar.firstChild.style.width = (Math.max(0, Math.min(1, bar)) * 100).toFixed(2) + "%";
   const text = meta.filter(Boolean);
   if (parts.meta.textContent !== text.join("")) parts.meta.replaceChildren(...text.map((item) => h("span", {text: item})));
   parts.action.hidden = !action;
-  if (action) parts.action.textContent = action.label;
+  if (action) {
+    parts.action.textContent = action.label;
+    parts.action.className = "btn" + (action.primary ? " primary" : "");
+  }
   node.action = action && action.run;
 }
 
@@ -284,7 +293,29 @@ const waiting = new Map();
 let cloud = [], cloudCounts = {}, cloudLoaded = false, oldFailures = false;
 // Older pages of 115's failed and finished lists, loaded with 加载更多 below the newest page.
 const older = {failed: {page: 1, tasks: [], end: false}, done: {page: 1, tasks: [], end: false}};
-const cloudSearch = {q: "", state: "", page: 1, count: 0, tasks: [], busy: false, seq: 0, timer: 0};
+const NAS_BADGES = {
+  none: {kind: "missing", text: "未下到 NAS"},
+  downloading: {kind: "downloading", text: "正在下到 NAS"},
+  done: {kind: "done", text: "已下到 NAS"},
+  unknown: {kind: "unknown", text: "检查中…"},
+};
+const cloudSearch = {q: "", nas: "all", state: "", page: 1, count: 0, hasMore: false, partial: false,
+                     tasks: [], busy: false, seq: 0, timer: 0};
+
+function nasBadgeFor(nasState) {
+  return (nasState && NAS_BADGES[nasState]) || null;
+}
+
+function renderCloudFilterButtons() {
+  const group = $("cloud-nas-filter");
+  if (!group) return;
+  group.hidden = tab !== "cloud-done";
+  if (typeof group.querySelectorAll === "function") {
+    for (const btn of group.querySelectorAll(".seg-btn")) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.nas === cloudSearch.nas));
+    }
+  }
+}
 
 function saveWaiting() {
   try {
@@ -349,16 +380,21 @@ function updateNasDoneHint() {
 // selectable: a row of the 云下载 tabs, which can be ticked for deleting.
 function cloudRow(node, task, selectable) {
   const running = task.state === "downloading";
-  const actionLabel = task.folder ? "选文件下到 NAS" : "下到 NAS";
+  const alreadyOnNas = task.nas === "done";
+  const actionLabel = alreadyOnNas
+    ? (task.folder ? "重新选文件" : "重新下到 NAS")
+    : (task.folder ? "选文件下到 NAS" : "下到 NAS");
+  const nasBadge = task.state === "done" ? nasBadgeFor(task.nas) : null;
   paint(node, {
     state: task.state, live: running, name: task.name, folder: task.folder,
     bar: running || (task.state === "waiting" && task.percent > 0) ? task.percent / 100 : null,
     right: running ? percent(task.percent / 100) : task.state === "done" ? "已完成" : task.text || "等待中",
+    nasBadge,
     meta: [task.size ? size(task.size) : "", running && task.speed ? size(task.speed) + "/s" : "",
            running && task.left > 0 ? "剩余 " + duration(task.left) : "", AUTO[task.auto] || ""],
     // Tasks marked for automatic download go to the NAS whole; picking from them too would download twice.
     action: task.ready && task.hash && task.auto !== "等待云下载完成"
-      ? {label: actionLabel, run: () => openOffline(task.hash)} : null,
+      ? {label: actionLabel, primary: task.nas === "none", run: () => openOffline(task.hash)} : null,
     select: selectable && task.hash ? selectView(node, task.hash) : null,
   });
 }
@@ -376,6 +412,9 @@ async function refreshCloud() {
       sync($("cloud"), [], null, null, error.message);
       sync($("cloud-done"), [], null, null, error.message);
     }
+  }
+  if (tab === "cloud-done" && cloudSearch.nas !== "all" && !cloudSearch.busy) {
+    runCloudSearch(cloudSearch.q, false, true);
   }
   $("count-cloud").textContent = cloud.filter((task) => task.state === "downloading").length || "";
   $("count-cloud-done").textContent = cloudCounts.done || "";
@@ -396,6 +435,12 @@ function cloudLists() {
   };
 }
 
+function isCloudQueryActive() {
+  if (tab === "cloud") return !!cloudSearch.q;
+  if (tab === "cloud-done") return !!cloudSearch.q || cloudSearch.nas !== "all";
+  return false;
+}
+
 function renderCloud() {
   const lists = cloudLists(), key = (task) => task.hash || task.name;
   const row = (node, task) => cloudRow(node, task, true);
@@ -403,21 +448,30 @@ function renderCloud() {
   updateNasDoneHint();
   const inCloudTab = tab === "cloud" || tab === "cloud-done";
   $("cloud-bar").hidden = !inCloudTab;
+  renderCloudFilterButtons();
   if (inCloudTab) {
     $("cloud-q").placeholder = tab === "cloud-done" ? "在已完成的云下载中搜索名称或哈希…" : "在全部云下载任务中搜索名称或哈希…";
   }
   $("cloud-q-clear").hidden = !cloudSearch.q;
-  if (cloudSearch.q && inCloudTab) {
+  if (isCloudQueryActive()) {
     const targetList = tab === "cloud-done" ? $("cloud-done") : $("cloud");
-    const emptyText = cloudSearch.busy ? "正在搜索云下载任务…" : "没有找到匹配「" + cloudSearch.q + "」的云下载任务";
+    const filterDesc = cloudSearch.nas === "missing" ? "未下到 NAS 的" : cloudSearch.nas === "done" ? "已下到 NAS 的" : "";
+    const emptyText = cloudSearch.busy
+      ? "正在筛选云下载任务…"
+      : cloudSearch.q
+      ? "没有找到匹配「" + cloudSearch.q + "」的" + filterDesc + "云下载任务"
+      : "没有" + filterDesc + "已完成云下载任务";
     sync(targetList, cloudSearch.tasks, key, row, emptyText);
     pickable[tab] = cloudSearch.tasks.filter((task) => task.hash).map((task) => task.hash);
-    $("cloud-q-meta").textContent = cloudSearch.busy ? "搜索中…" : "找到 " + cloudSearch.count + " 个";
-    const moreSearch = Math.max(0, cloudSearch.count - cloudSearch.tasks.length);
+    const countLabel = cloudSearch.count + (cloudSearch.partial ? "+" : "");
+    $("cloud-q-meta").textContent = cloudSearch.busy ? "读取中…" : "找到 " + countLabel + " 个";
+    const moreSearch = cloudSearch.hasMore || cloudSearch.count > cloudSearch.tasks.length;
+    const moreSummary = "已列出 " + cloudSearch.tasks.length + " 个"
+      + (cloudSearch.partial ? "（后方还有更多任务）" : "，共 " + cloudSearch.count + " 个");
     $("cloud-more").hidden = tab !== "cloud" || !moreSearch;
-    $("cloud-more-text").textContent = "已列出 " + cloudSearch.tasks.length + " 个，共 " + cloudSearch.count + " 个";
+    $("cloud-more-text").textContent = moreSummary;
     $("cloud-done-more").hidden = tab !== "cloud-done" || !moreSearch;
-    $("cloud-done-more-text").textContent = "已列出 " + cloudSearch.tasks.length + " 个，共 " + cloudSearch.count + " 个";
+    $("cloud-done-more-text").textContent = moreSummary;
     renderBulk();
     return;
   }
@@ -436,13 +490,32 @@ function renderCloud() {
   renderBulk();
 }
 
-async function runCloudSearch(query, append = false) {
+function setCloudNasFilter(nasValue, persist = true) {
+  const clean = ["all", "missing", "done"].includes(nasValue) ? nasValue : "all";
+  cloudSearch.nas = clean;
+  if (persist) {
+    try {
+      if (clean === "all") sessionStorage.removeItem("115-nas-filter");
+      else sessionStorage.setItem("115-nas-filter", clean);
+    } catch (error) {
+      // Ignore unavailable storage.
+    }
+  }
+  picked.clear();
+  renderCloudFilterButtons();
+  runCloudSearch(cloudSearch.q, false);
+}
+
+async function runCloudSearch(query, append = false, silentRefresh = false) {
   const q = query.trim();
   cloudSearch.q = q;
-  if (!q) {
+  const useNas = tab === "cloud-done" ? cloudSearch.nas : "all";
+  if (!q && useNas === "all") {
     cloudSearch.tasks = [];
     cloudSearch.count = 0;
     cloudSearch.page = 1;
+    cloudSearch.hasMore = false;
+    cloudSearch.partial = false;
     cloudSearch.busy = false;
     renderCloud();
     return;
@@ -451,21 +524,28 @@ async function runCloudSearch(query, append = false) {
   const nextPage = append ? cloudSearch.page + 1 : 1;
   const seq = ++cloudSearch.seq;
   cloudSearch.state = searchState;
-  cloudSearch.busy = true;
-  if (!append) cloudSearch.tasks = [];
-  renderCloud();
+  if (!silentRefresh) {
+    cloudSearch.busy = true;
+    if (!append) cloudSearch.tasks = [];
+    renderCloud();
+  }
   const moreBtn = $(tab === "cloud-done" ? "cloud-done-more-btn" : "cloud-more-btn");
   if (append) moreBtn.disabled = true;
   try {
-    const data = await api("api/offline?state=" + searchState + "&page=" + nextPage + "&q=" + encodeURIComponent(q));
+    let url = "api/offline?state=" + searchState + "&page=" + nextPage;
+    if (q) url += "&q=" + encodeURIComponent(q);
+    if (useNas !== "all") url += "&nas=" + encodeURIComponent(useNas);
+    const data = await api(url);
     if (seq !== cloudSearch.seq) return;
     const known = new Set(append ? cloudSearch.tasks.map((task) => task.hash) : []);
     const incoming = (data.tasks || []).filter((task) => !task.hash || !known.has(task.hash));
     cloudSearch.tasks = append ? cloudSearch.tasks.concat(incoming) : incoming;
     cloudSearch.page = nextPage;
     cloudSearch.count = Number(data.count) || cloudSearch.tasks.length;
+    cloudSearch.partial = !!data.partial;
+    cloudSearch.hasMore = typeof data.has_more === "boolean" ? data.has_more : cloudSearch.tasks.length < cloudSearch.count;
   } catch (error) {
-    if (seq === cloudSearch.seq) say(error.message, false);
+    if (seq === cloudSearch.seq && !silentRefresh) say(error.message, false);
   } finally {
     if (append) moreBtn.disabled = false;
     if (seq === cloudSearch.seq) {
@@ -709,6 +789,7 @@ async function deleteNas(ids) {
   say(nasReport(result), !result.failed.length && !result.error);
   renderTransfers();
   kickTransfers();
+  kickCloud();
 }
 
 function nasReport({deleted, missing, failed, error}) {
@@ -862,7 +943,18 @@ function show(listing, {all = false, context = null, keep = false} = {}) {
   if (keep && picker.listing && picker.listing.result) listing.result = picker.listing.result;
   picker.listing = listing;
   picker.items = listing.items.slice().sort(compare);
-  picker.selected = new Set(picker.items.filter((item) => all || kept.has(item.id)).map((item) => item.id));
+  if (all && listing.kind !== "share") {
+    const notOnNas = picker.items.filter((item) => item.nas !== "done");
+    if (notOnNas.length > 0) {
+      picker.selected = new Set(notOnNas.map((item) => item.id));
+    } else if (picker.items.length === 1) {
+      picker.selected = new Set(picker.items.map((item) => item.id));
+    } else {
+      picker.selected = new Set();
+    }
+  } else {
+    picker.selected = new Set(picker.items.filter((item) => all || kept.has(item.id)).map((item) => item.id));
+  }
   const focus = listing.focus && picker.items.find((item) => item.name === listing.focus && !item.is_dir);
   if (focus) picker.selected.add(focus.id);
   picker.last = -1;
@@ -875,11 +967,15 @@ function show(listing, {all = false, context = null, keep = false} = {}) {
   applyFilter();
   renderMore();
   renderSelection();
+  resolvePickerFolders(listing);
 }
 
 function renderMore() {
   const listing = picker.listing;
-  $("empty").hidden = picker.items.length > 0;
+  if (!listing) return;
+  const visibleCount = picker.rows.filter((ref) => !ref.row.hidden).length;
+  $("empty").hidden = visibleCount > 0;
+  $("empty").textContent = picker.items.length > 0 ? "没有符合筛选条件的文件或文件夹" : "这个文件夹是空的";
   $("truncated").hidden = !listing.truncated;
   $("more-text").textContent = "已列出 " + picker.items.length + " 项，共 " + listing.count + " 项";
 }
@@ -903,10 +999,45 @@ async function loadMore() {
     renderRows();
     applyFilter();
     renderMore();
+    resolvePickerFolders(listing);
   } catch (error) {
     say(error.message, false);
   } finally {
     setBusy(false);
+  }
+}
+
+async function resolvePickerFolders(listing) {
+  if (!listing || listing.kind === "share") return;
+  while (picker.listing === listing) {
+    const pending = picker.items.filter((item) => item.is_dir && item.cid && item.nas === "unknown").slice(0, 30);
+    if (!pending.length) return;
+    try {
+      const res = await api("api/browse", {
+        kind: "nas",
+        folders: pending.map((item) => ({cid: String(item.cid), name: item.name})),
+      });
+      if (picker.listing !== listing) return;
+      const folderMap = (res && res.folders) || {};
+      for (const item of pending) {
+        item.nas = folderMap[String(item.cid)] || "none";
+      }
+      picker.rows.forEach((ref, idx) => {
+        const badgeInfo = nasBadgeFor(picker.items[idx].nas);
+        if (ref.badge) {
+          ref.badge.hidden = !badgeInfo;
+          if (badgeInfo) {
+            ref.badge.className = "nas-tag " + badgeInfo.kind;
+            ref.badge.textContent = badgeInfo.text;
+          }
+        }
+      });
+      applyFilter();
+      renderMore();
+      renderSelection();
+    } catch (error) {
+      return;
+    }
   }
 }
 
@@ -936,17 +1067,21 @@ function renderRows(focus) {
     const name = item.is_dir
       ? h("button", {class: "open", type: "button", text: item.name, onclick: (event) => { event.stopPropagation(); openFolder(item); }})
       : h("span", {text: item.name});
+    const badgeInfo = nasBadgeFor(item.nas);
+    const badge = h("span", {class: "nas-tag" + (badgeInfo ? " " + badgeInfo.kind : ""),
+                             text: badgeInfo ? badgeInfo.text : "", hidden: !badgeInfo});
+    const titleLine = h("span", {class: "label-row"}, name, badge);
     const bytes = item.is_dir ? "" : size(item.size), time = stamp(item.time);
     // Phones hide the size and time columns and show them under the name instead.
     const sub = h("span", {class: "sub", text: [bytes, time].filter(Boolean).join(" · ")});
     const row = h("tr", {class: (box.checked ? "on" : "") + (item === focus ? " focus" : "")},
-      h("td", {class: "c"}, box), h("td", null, h("div", {class: "cell"}, slot, h("div", {class: "label"}, name, sub))),
+      h("td", {class: "c"}, box), h("td", null, h("div", {class: "cell"}, slot, h("div", {class: "label"}, titleLine, sub))),
       h("td", {class: "size", text: bytes}), h("td", {class: "time", text: time}));
     row.addEventListener("click", (event) => {
       if (event.target.closest(".open")) return;
       choose(index, event.shiftKey, event.target === box ? box.checked : !picker.selected.has(item.id));
     });
-    return {row, box};
+    return {row, box, badge};
   });
   $("rows").replaceChildren(...picker.rows.map((ref) => ref.row));
   if (focus) picker.rows[picker.items.indexOf(focus)].row.scrollIntoView({block: "center"});
@@ -1026,6 +1161,7 @@ async function fetchItems(items, label) {
     picker.rows.forEach((ref, index) => check(index, false));
     selectTab("nas");
     boost();
+    kickCloud();
   } catch (error) {
     say(error.message, false);
   } finally {
@@ -1252,16 +1388,14 @@ function selectTab(name, persist = true, kick = true) {
     !transfers.items.some((item) => RUNNING.has(item.state) || item.state === "paused");
   const inCloudTab = name === "cloud" || name === "cloud-done";
   $("cloud-bar").hidden = !inCloudTab;
+  renderCloudFilterButtons();
   if (inCloudTab) {
     $("cloud-q").placeholder = name === "cloud-done" ? "在已完成的云下载中搜索名称或哈希…" : "在全部云下载任务中搜索名称或哈希…";
   }
   updateNasDoneHint();
-  if (switched && cloudSearch.q && (name === "cloud" || name === "cloud-done")) {
-    const targetState = name === "cloud-done" ? "done" : "all";
-    if (cloudSearch.state !== targetState) {
-      runCloudSearch(cloudSearch.q, false);
-      return;
-    }
+  if (switched && inCloudTab && (cloudSearch.q || (name === "cloud-done" && cloudSearch.nas !== "all"))) {
+    runCloudSearch(cloudSearch.q, false);
+    return;
   }
   redraw();
   if (kick && name.startsWith("cloud") && typeof kickCloud === "function") kickCloud();
@@ -1270,6 +1404,13 @@ function selectTab(name, persist = true, kick = true) {
 function restoreSession() {
   loadWaiting();
   updateWaiting();
+  try {
+    const savedNas = sessionStorage.getItem("115-nas-filter") || "all";
+    if (["all", "missing", "done"].includes(savedNas)) cloudSearch.nas = savedNas;
+  } catch (error) {
+    // Ignore unavailable storage.
+  }
+  renderCloudFilterButtons();
   let savedTab = (location.hash || "").replace(/^#/, "");
   if (!TABS.includes(savedTab)) {
     try {
@@ -1279,6 +1420,7 @@ function restoreSession() {
     }
   }
   if (TABS.includes(savedTab) && savedTab !== tab) selectTab(savedTab, true, false);
+  else if (tab === "cloud-done" && cloudSearch.nas !== "all") runCloudSearch(cloudSearch.q, false);
   try {
     const savedPicker = JSON.parse(sessionStorage.getItem("115-picker") || "null");
     if (savedPicker && savedPicker.kind === "offline" && savedPicker.hash) {
@@ -1367,8 +1509,12 @@ $("bulk-all").addEventListener("change", () => {
   redraw();
 });
 $("bulk-delete").addEventListener("click", () => (tab === "recent" ? deleteNas([...picked]) : deleteTasks([...picked])));
-$("cloud-more-btn").addEventListener("click", () => (cloudSearch.q ? runCloudSearch(cloudSearch.q, true) : moreFailures()));
-$("cloud-done-more-btn").addEventListener("click", () => (cloudSearch.q ? runCloudSearch(cloudSearch.q, true) : loadOlder("done")));
+$("cloud-more-btn").addEventListener("click", () => (isCloudQueryActive() ? runCloudSearch(cloudSearch.q, true) : moreFailures()));
+$("cloud-done-more-btn").addEventListener("click", () => (isCloudQueryActive() ? runCloudSearch(cloudSearch.q, true) : loadOlder("done")));
+$("cloud-nas-filter").addEventListener("click", (event) => {
+  const btn = event.target.closest(".seg-btn");
+  if (btn && btn.dataset.nas) setCloudNasFilter(btn.dataset.nas);
+});
 $("waiting-clear").addEventListener("click", () => {
   waiting.clear();
   saveWaiting();
@@ -1413,9 +1559,22 @@ $("all").addEventListener("change", () => {
 });
 function applyFilter() {
   const words = $("filter").value.trim().toLowerCase();
-  picker.rows.forEach((ref, index) => { ref.row.hidden = !!words && !picker.items[index].name.toLowerCase().includes(words); });
+  const nasMode = $("picker-nas") ? $("picker-nas").value : "all";
+  picker.rows.forEach((ref, index) => {
+    const item = picker.items[index];
+    const missWord = !!words && !item.name.toLowerCase().includes(words);
+    const missNas = (nasMode === "missing" && item.nas === "done")
+      || (nasMode === "done" && item.nas !== "done");
+    ref.row.hidden = missWord || missNas;
+  });
+  renderMore();
 }
 $("filter").addEventListener("input", () => {
+  applyFilter();
+  picker.last = -1;
+  renderSelection();
+});
+$("picker-nas").addEventListener("change", () => {
   applyFilter();
   picker.last = -1;
   renderSelection();

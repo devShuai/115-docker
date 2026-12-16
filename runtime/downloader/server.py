@@ -22,6 +22,7 @@ import client  # noqa: E402
 import history  # noqa: E402
 import jobs  # noqa: E402
 import links  # noqa: E402
+import nas  # noqa: E402
 import play  # noqa: E402
 import session  # noqa: E402
 
@@ -42,6 +43,7 @@ RECENT = ("running", "failed", "done")
 # Searching cloud tasks reads a whole list (115 has no task search): 30 tasks a page, five pages a round
 # trip, at most 100 pages. Paging and typing reuse a scan for a minute; adding or deleting starts over.
 OFFLINE_PAGE, SCAN_BATCH, SCAN_PAGES, SCAN_SECONDS = 30, 5, 100, 60
+INLINE_FOLDER_PROBES, MAX_SCAN_FOLDER_PROBES, MAX_NAS_BATCH = 24, 96, 50
 TRANSFER_KEYS = {0: "downloading", 1: "paused", 2: "done", 3: "failed", 4: "waiting"}
 # 115 Browser initializes _remain_time_sec to 100000000 (~1157 days) before HTTP transfer starts.
 UNKNOWN_REMAIN = 100_000_000
@@ -103,9 +105,14 @@ def _tidy(text, suffix=""):
     return (text or "") if value is None else human_size(value) + suffix
 
 
-def offline_view(task, auto=None):
+def _offline_state(task):
     status = _number(task.get("status"))
-    state = DISPLAY_KEYS.get(task.get("display_status")) or OFFLINE_KEYS.get(status, "waiting")
+    return DISPLAY_KEYS.get(task.get("display_status")) or OFFLINE_KEYS.get(status, "waiting")
+
+
+def offline_view(task, auto=None, nas_state=None):
+    status = _number(task.get("status"))
+    state = _offline_state(task)
     has_target = bool((task.get("pick_code") or "").strip()) or (
         bool(str(task.get("file_id") or "").strip().lstrip("0")) and bool((task.get("name") or "").strip())
     )
@@ -120,6 +127,8 @@ def offline_view(task, auto=None):
             "ready": status == 2 and has_target and str(task.get("move", 1)) not in ("0", "-1")}
     if auto:
         view["auto"] = auto
+    if state == "done" and nas_state:
+        view["nas"] = nas_state
     return view
 
 
@@ -341,11 +350,13 @@ class App:
         self.player = player or play.Player(cloud)
         self.profile_dir, self.clock = profile_dir, clock
         self.download_root = Path(download_root or DOWNLOAD_ROOT)
+        self.nas = nas.NasTracker(profile_dir, lambda: self.download_root, clock=clock)
         self.accepted = set()
         self.failures = {}
         self.samples = {}  # download id -> (time, bytes on disk, smoothed bytes per second)
         self.lock = threading.Lock()
         self.scans = {}  # 115 list stat -> (time, every task in it), for searching cloud tasks
+        self.page_scans = {}  # (stat, page) -> (time, tasks, total_pages)
         self.scan_epoch = 0  # moves when tasks are added or deleted; a scan begun before that is not kept
         self.scanning = threading.Lock()  # one scan at a time; requests typed meanwhile reuse it
 
@@ -402,7 +413,189 @@ class App:
     def forget_scans(self):
         with self.lock:
             self.scans.clear()
+            self.page_scans.clear()
             self.scan_epoch += 1
+
+    def _ensure_transfers(self):
+        if hasattr(self.cloud, "ensure_transfer_page"):
+            try:
+                self.cloud.ensure_transfer_page()
+            except (client.BrowserUnavailable, OSError):
+                pass
+
+    def _offline_nas_states(self, tasks):
+        """Return {id(task): 'done' | 'downloading' | 'none'} for finished tasks in tasks."""
+        done_tasks = [task for task in tasks if _offline_state(task) == "done"]
+        if not done_tasks:
+            return {}
+        snap = self.nas.snapshot()
+        folder_cids = [
+            str(task.get("file_id") or "").strip()
+            for task in done_tasks
+            if str(task.get("file_category")) == "0" and str(task.get("file_id") or "").strip().lstrip("0").isdigit()
+        ]
+        resolved = self.nas.resolve_folders(self.cloud, folder_cids) if folder_cids else {}
+        states = {}
+        for task in done_tasks:
+            if str(task.get("file_category")) == "0":
+                cid = str(task.get("file_id") or "").strip()
+                states[id(task)] = snap.folder_state(resolved.get(cid), task.get("name") or "")
+            else:
+                states[id(task)] = snap.file_state(
+                    task.get("pick_code") or "", task.get("name") or "", _number(task.get("size"))
+                )
+        return states
+
+    def _matches_nas_filter(self, nas_state, nas_filter):
+        if nas_filter == "done":
+            return nas_state == "done"
+        if nas_filter == "missing":
+            return nas_state != "done"
+        return True
+
+    def _cached_offline_batch(self, stat, start_page, end_page):
+        """Read pages [start_page..end_page] of stat, caching each page for SCAN_SECONDS."""
+        now = self.clock()
+        with self.lock:
+            epoch = self.scan_epoch
+            cached = {}
+            missing = []
+            for p in range(start_page, end_page + 1):
+                entry = self.page_scans.get((stat, p))
+                if entry and now - entry[0] < SCAN_SECONDS:
+                    cached[p] = (entry[1], entry[2])
+                else:
+                    missing.append(p)
+        if missing:
+            results = self.cloud.offline_lists([(stat, p) for p in missing])
+            fetched_at = self.clock()
+            with self.lock:
+                for p, res in zip(missing, results):
+                    items = list(res.get("tasks") or [])
+                    pages = int(res.get("page_count") or 0) or -(-int(res.get("count") or 0) // OFFLINE_PAGE)
+                    pages = min(max(pages, 1), SCAN_PAGES)
+                    cached[p] = (items, pages)
+                    if self.scan_epoch == epoch:
+                        self.page_scans[(stat, p)] = (fetched_at, items, pages)
+        return [cached[p] for p in range(start_page, end_page + 1) if p in cached]
+
+    def _filter_offline_by_nas(self, state, nas_filter, page, words=""):
+        """Filter finished cloud tasks by NAS status ('missing' or 'done'), composable with q and page."""
+        stat = OFFLINE_LISTS.get(state, client.DONE) if state in ("done", "all") else client.DONE
+        if words.strip():
+            q = links.search_query(words)
+            raw = [t for t in self.search_offline(OFFLINE_LISTS.get(state, 0), q) if _offline_state(t) == "done"]
+            matched = []
+            nas_map = {}
+            for idx in range(0, len(raw), OFFLINE_PAGE):
+                chunk = raw[idx:idx + OFFLINE_PAGE]
+                chunk_states = self._offline_nas_states(chunk)
+                for task in chunk:
+                    st = chunk_states.get(id(task), "none")
+                    if self._matches_nas_filter(st, nas_filter):
+                        matched.append(task)
+                        nas_map[id(task)] = st
+            shown = matched[(page - 1) * OFFLINE_PAGE:page * OFFLINE_PAGE]
+            return shown, nas_map, {
+                "count": len(matched),
+                "q": q,
+                "nas": nas_filter,
+                "has_more": page * OFFLINE_PAGE < len(matched),
+            }
+
+        need = page * OFFLINE_PAGE + 1
+        matched = []
+        nas_map = {}
+        seen_hashes = set()
+        uncached_probes = 0
+        current_page = 1
+        total_pages = 1
+        exhausted = True
+
+        first_batch = self._cached_offline_batch(stat, 1, 1)
+        if first_batch:
+            first_tasks, total_pages = first_batch[0]
+            pages_to_process = [(1, first_tasks)]
+        else:
+            pages_to_process = []
+
+        while current_page <= total_pages:
+            if not pages_to_process:
+                batch_end = min(current_page + SCAN_BATCH - 1, total_pages)
+                fetched = self._cached_offline_batch(stat, current_page, batch_end)
+                pages_to_process = list(zip(range(current_page, current_page + len(fetched)), (pair[0] for pair in fetched)))
+                if not pages_to_process:
+                    break
+            p_num, p_tasks = pages_to_process.pop(0)
+            current_page = p_num + 1
+            unique_tasks = []
+            for task in p_tasks:
+                if _offline_state(task) != "done":
+                    continue
+                key = task.get("info_hash") or id(task)
+                if key in seen_hashes:
+                    continue
+                seen_hashes.add(key)
+                unique_tasks.append(task)
+                if str(task.get("file_category")) == "0":
+                    cid = str(task.get("file_id") or "").strip()
+                    if cid and cid != "0" and cid.isdigit() and not self.nas.get_cached_folder(cid)[0]:
+                        uncached_probes += 1
+            chunk_states = self._offline_nas_states(unique_tasks)
+            for task in unique_tasks:
+                st = chunk_states.get(id(task), "none")
+                if self._matches_nas_filter(st, nas_filter):
+                    matched.append(task)
+                    nas_map[id(task)] = st
+            if current_page <= total_pages:
+                if len(matched) >= need:
+                    exhausted = False
+                    break
+                if uncached_probes >= MAX_SCAN_FOLDER_PROBES and len(matched) > 0:
+                    exhausted = False
+                    break
+
+        shown = matched[(page - 1) * OFFLINE_PAGE:page * OFFLINE_PAGE]
+        has_more = len(matched) > page * OFFLINE_PAGE or not exhausted
+        extra = {"count": len(matched), "nas": nas_filter, "has_more": has_more}
+        if not exhausted:
+            extra["partial"] = True
+        return shown, nas_map, extra
+
+    def _annotate_listing(self, listing):
+        """Attach items[].nas ('done', 'downloading', 'none', or 'unknown') to drive/search/share listings."""
+        items = listing.get("items") if isinstance(listing, dict) else None
+        if not items:
+            return listing
+        snap = self.nas.snapshot()
+        is_share = listing.get("kind") == "share"
+        uncached = []
+        for item in items:
+            if not item.get("is_dir"):
+                item["nas"] = snap.file_state("" if is_share else (item.get("pc") or ""),
+                                              item.get("name") or "", _number(item.get("size")))
+            elif is_share:
+                item["nas"] = snap.folder_state(None, item.get("name") or "")
+            else:
+                cid = str(item.get("cid") or "").strip()
+                hit, top = self.nas.get_cached_folder(cid)
+                if hit:
+                    item["nas"] = snap.folder_state(top, item.get("name") or "")
+                else:
+                    uncached.append(item)
+        if uncached:
+            inline = uncached[:INLINE_FOLDER_PROBES]
+            rest = uncached[INLINE_FOLDER_PROBES:]
+            resolved = self.nas.resolve_folders(self.cloud, [it.get("cid") for it in inline])
+            for item in inline:
+                cid = str(item.get("cid") or "").strip()
+                if cid in resolved or self.nas.get_cached_folder(cid)[0]:
+                    item["nas"] = snap.folder_state(resolved.get(cid), item.get("name") or "")
+                else:
+                    item["nas"] = "unknown"
+            for item in rest:
+                item["nas"] = "unknown"
+        return listing
 
     def search_offline(self, stat, q):
         """Tasks whose name contains q, ignoring case, or whose info_hash is q."""
@@ -451,36 +644,49 @@ class App:
         if path == "/api/offline":
             page = max(1, min(int((query.get("page") or ["1"])[0]), 100))
             words = (query.get("q") or [""])[0]
+            nas_filter = (query.get("nas") or [""])[0].strip()
+            if nas_filter not in ("", "all", "missing", "done"):
+                raise ValueError("nas 只能是 all、missing 或 done")
             # page on its own keeps paging the unfiltered list, as older clients do.
-            state = (query.get("state") or ["all" if page > 1 or words.strip() else "recent"])[0]
-            if words.strip():
+            default_state = "done" if nas_filter in ("missing", "done") else ("all" if page > 1 or words.strip() else "recent")
+            state = (query.get("state") or [default_state])[0]
+            if state not in OFFLINE_LISTS and state != "recent":
+                raise ValueError("state 只能是 recent、running、failed、done 或 all")
+            if nas_filter in ("missing", "done"):
+                tasks, nas_states, extra = self._filter_offline_by_nas(state, nas_filter, page, words)
+            elif words.strip():
                 q = links.search_query(words)
-                if state not in OFFLINE_LISTS and state != "recent":
-                    raise ValueError("state 只能是 recent、running、failed、done 或 all")
                 matches = self.search_offline(OFFLINE_LISTS.get(state, 0), q)  # recent searches every task
                 tasks = matches[(page - 1) * OFFLINE_PAGE:page * OFFLINE_PAGE]
+                nas_states = self._offline_nas_states(tasks)
                 extra = {"count": len(matches), "q": q}
+                if nas_filter == "all":
+                    extra["nas"] = "all"
             elif state == "recent":
                 results = self.cloud.offline_lists([(OFFLINE_LISTS[name], 1) for name in RECENT])
                 # A task that finishes between the requests keeps its later state.
                 latest = {task.get("info_hash") or id(task): task for result in results for task in result.get("tasks") or []}
                 tasks = sorted(latest.values(), key=lambda task: -_number(task.get("add_time")))
+                nas_states = self._offline_nas_states(tasks)
                 counts = {name: int(result.get("count") or 0) for name, result in zip(RECENT, results)}
                 extra = {"count": sum(counts.values()), "counts": counts}
-            elif state in OFFLINE_LISTS:
+            else:
                 result = self.cloud.offline_tasks(page, OFFLINE_LISTS[state])
                 tasks, extra = result.get("tasks") or [], {"count": int(result.get("count") or 0)}
-            else:
-                raise ValueError("state 只能是 recent、running、failed、done 或 all")
+                nas_states = self._offline_nas_states(tasks)
+                if nas_filter == "all":
+                    extra["nas"] = "all"
             watched = {task["hash"]: task["status"] for task in self.watcher.snapshot()}
-            return {"tasks": [offline_view(task, watched.get(task.get("info_hash"))) for task in tasks], **extra}
+            return {"tasks": [offline_view(task, watched.get(task.get("info_hash")), nas_states.get(id(task)))
+                              for task in tasks], **extra}
         if path == "/api/offline/content":
             order = _query_order(query)
             task = self.cloud.find_offline(links.task_hash((query.get("hash") or [""])[0]))
             if task is None:
                 raise ValueError("最近的云下载任务里找不到它")
-            listing = self.cloud.offline_content(task, order)
-            listing["task"] = offline_view(task)
+            listing = self._annotate_listing(self.cloud.offline_content(task, order))
+            nas_states = self._offline_nas_states([task])
+            listing["task"] = offline_view(task, nas_state=nas_states.get(id(task)))
             return listing
         if path == "/api/transfers":
             try:
@@ -504,8 +710,8 @@ class App:
             return {"tasks": self.watcher.snapshot()}
         if path == "/api/search":
             q = links.search_query((query.get("q") or [""])[0])
-            return self.cloud.search_drive(q, links.offset((query.get("offset") or ["0"])[0]),
-                                           links.folder_id((query.get("cid") or ["0"])[0]))
+            return self._annotate_listing(self.cloud.search_drive(q, links.offset((query.get("offset") or ["0"])[0]),
+                                                                  links.folder_id((query.get("cid") or ["0"])[0])))
         if path == "/api/play":
             cid = (query.get("cid") or [""])[0]
             if cid:
@@ -573,20 +779,49 @@ class App:
             if kind == "links":
                 return {"kind": "links", "links": links.offline_links(text)}
             if kind == "path":
-                return self.cloud.open_path(links.drive_path(text), links.drive_order(body.get("sort"), body.get("asc")))
-            return self._share({"url": text, "receive_code": body.get("receive_code")})
+                return self._annotate_listing(
+                    self.cloud.open_path(links.drive_path(text), links.drive_order(body.get("sort"), body.get("asc")))
+                )
+            return self._annotate_listing(self._share({"url": text, "receive_code": body.get("receive_code")}))
         if path == "/api/browse":
+            if body.get("kind") == "nas":
+                raw_folders = body.get("folders")
+                if not isinstance(raw_folders, list) or not (0 < len(raw_folders) <= MAX_NAS_BATCH):
+                    raise ValueError(f"folders 必须是 1–{MAX_NAS_BATCH} 项的列表")
+                cids = []
+                names = {}
+                for entry in raw_folders:
+                    if isinstance(entry, dict):
+                        cid = links.folder_id(entry.get("cid"))
+                        name = str(entry.get("name") or "")
+                    else:
+                        cid = links.folder_id(entry)
+                        name = ""
+                    if cid == "0":
+                        raise ValueError("目录 ID 无效")
+                    cids.append(cid)
+                    names[cid] = name
+                snap = self.nas.snapshot()
+                resolved = self.nas.resolve_folders(self.cloud, cids)
+                return {
+                    "kind": "nas",
+                    "folders": {cid: snap.folder_state(resolved.get(cid), names.get(cid, "")) for cid in dict.fromkeys(cids)},
+                }
             start = links.offset(body.get("offset"))
             if body.get("kind") == "share":
-                return self._share(body, links.folder_id(body.get("cid"), share=True), start)
-            return self.cloud.browse_drive(links.folder_id(body.get("cid", "0")), start,
-                                           links.drive_order(body.get("sort"), body.get("asc")))
+                return self._annotate_listing(self._share(body, links.folder_id(body.get("cid"), share=True), start))
+            return self._annotate_listing(
+                self.cloud.browse_drive(links.folder_id(body.get("cid", "0")), start,
+                                        links.drive_order(body.get("sort"), body.get("asc")))
+            )
         if path == "/api/download":
             if "items" in body:
                 items = links.picked_items(body["items"])
             else:
                 items = [self.cloud.resolve(links.drive_path(_text(body.get("path"))))]
             self.cloud.download(items)
+            self.nas.invalidate()
+            self._ensure_transfers()
             return {"count": len(items), "names": [item["n"] for item in items][:20],
                     "name": items[0]["n"], "is_dir": items[0]["is_dir"]}
         if path == "/api/delete":
@@ -594,6 +829,7 @@ class App:
             pid = body.get("pid")
             pid = pid if isinstance(pid, str) and pid.isdigit() else ""
             self.cloud.delete_files(ids, pid)
+            self.nas.evict_folders([*ids, pid] if pid else ids)
             return {"count": len(ids)}
         if path == "/api/offline/delete":
             hashes = links.task_hashes(body.get("hashes"))
@@ -601,12 +837,16 @@ class App:
             self.forget_scans()
             return {"count": len(hashes), "files": bool(body.get("files")), "forgotten": self.watcher.forget(hashes)}
         if path == "/api/local/delete":
-            return delete_local(self.profile_dir, links.download_ids(body.get("ids")), self.download_root)
+            result = delete_local(self.profile_dir, links.download_ids(body.get("ids")), self.download_root)
+            self.nas.invalidate()
+            return result
         if path == "/api/share":
             code = body.get("receive_code")
             share_code, receive_code, page = links.share_link(_text(body.get("url")), code if isinstance(code, str) else "")
             items = links.picked_items(body["items"], share=True) if "items" in body else None
             names = self.cloud.share(share_code, receive_code, page, items)
+            self.nas.invalidate()
+            self._ensure_transfers()
             return {"count": len(names), "names": names[:20]}
         raise NotFound
 
