@@ -79,6 +79,9 @@ function say(text, ok) {
   message.hidden = false;
   clearTimeout(messageTimer);
   if (ok) messageTimer = setTimeout(() => { message.hidden = true; }, 8000);
+  else if (message.getBoundingClientRect && message.scrollIntoView && message.getBoundingClientRect().top < 0) {
+    message.scrollIntoView({block: "nearest", behavior: "smooth"});
+  }
 }
 
 // Every delete asks first. Resolves to null when cancelled, else {checked} for the optional box.
@@ -576,7 +579,7 @@ async function loadOlder(state) {
     const known = new Set(cloud.concat(list.tasks).map((task) => task.hash));
     list.tasks = list.tasks.concat(data.tasks.filter((task) => task.hash && !known.has(task.hash)));
     list.page += 1;
-    list.end = !data.tasks.length || list.page >= 100;
+    list.end = !data.tasks.length || list.page >= 250;
     cloudCounts[state] = data.count;
   } catch (error) {
     say(error.message, false);

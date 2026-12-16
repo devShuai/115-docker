@@ -42,8 +42,9 @@ OFFLINE_LISTS = {"running": client.RUNNING, "failed": client.FAILED, "done": cli
 RECENT = ("running", "failed", "done")
 # Searching cloud tasks reads a whole list (115 has no task search): 30 tasks a page, five pages a round
 # trip, at most 100 pages. Paging and typing reuse a scan for a minute; adding or deleting starts over.
-OFFLINE_PAGE, SCAN_BATCH, SCAN_PAGES, SCAN_SECONDS = 30, 5, 100, 60
+OFFLINE_PAGE, SCAN_BATCH, SCAN_PAGES, SCAN_SECONDS = 30, 5, 250, 60
 INLINE_FOLDER_PROBES, MAX_SCAN_FOLDER_PROBES, MAX_NAS_BATCH = 10, 20, 30
+MAX_KNOWN_TASKS = 10000
 TRANSFER_KEYS = {0: "downloading", 1: "paused", 2: "done", 3: "failed", 4: "waiting"}
 # 115 Browser initializes _remain_time_sec to 100000000 (~1157 days) before HTTP transfer starts.
 UNKNOWN_REMAIN = 100_000_000
@@ -357,6 +358,7 @@ class App:
         self.lock = threading.Lock()
         self.scans = {}  # 115 list stat -> (time, every task in it), for searching cloud tasks
         self.page_scans = {}  # (stat, page) -> (time, tasks, total_pages)
+        self.known_tasks = {}  # lower(info_hash) -> raw task dict seen in recent listings/scans
         self.scan_epoch = 0  # moves when tasks are added or deleted; a scan begun before that is not kept
         self.scanning = threading.Lock()  # one scan at a time; requests typed meanwhile reuse it
 
@@ -408,12 +410,60 @@ class App:
             with self.lock:
                 if self.scan_epoch == epoch:
                     self.scans[stat] = (self.clock(), unique)
+            self._remember_tasks(unique)
             return unique
 
-    def forget_scans(self):
+    def _remember_tasks(self, tasks):
+        if not tasks:
+            return
+        with self.lock:
+            for task in tasks:
+                h = (task.get("info_hash") or "").strip().casefold()
+                if h:
+                    self.known_tasks[h] = task
+            if len(self.known_tasks) > MAX_KNOWN_TASKS:
+                excess = len(self.known_tasks) - MAX_KNOWN_TASKS
+                for k in list(self.known_tasks)[:excess]:
+                    del self.known_tasks[k]
+
+    def _find_offline_task(self, info_hash):
+        """Find an offline task by info_hash: instant RAM hit for ready tasks, else newest 5 pages, else deep scan."""
+        target = (info_hash or "").strip().casefold()
+        if not target:
+            return None
+        with self.lock:
+            cached = self.known_tasks.get(target)
+        if cached is not None and _offline_state(cached) == "done" and offline_view(cached)["ready"]:
+            return cached
+        found = self.cloud.find_offline(info_hash)
+        if found is not None:
+            self._remember_tasks([found])
+            return found
+        if not hasattr(self.cloud, "offline_lists"):
+            return None
+        for stat in (client.DONE, client.FAILED):
+            first = self._cached_offline_batch(stat, 1, 1)
+            if not first:
+                continue
+            first_tasks, total_pages = first[0]
+            for task in first_tasks:
+                if (task.get("info_hash") or "").strip().casefold() == target:
+                    return task
+            for start in range(6, total_pages + 1, SCAN_BATCH):
+                end = min(start + SCAN_BATCH - 1, total_pages)
+                for p_tasks, _ in self._cached_offline_batch(stat, start, end):
+                    for task in p_tasks:
+                        if (task.get("info_hash") or "").strip().casefold() == target:
+                            return task
+        return None
+
+    def forget_scans(self, deleted_hashes=()):
+        lowered = {str(h).strip().casefold() for h in (deleted_hashes or ()) if h}
         with self.lock:
             self.scans.clear()
             self.page_scans.clear()
+            for h in lowered:
+                self.known_tasks.pop(h, None)
             self.scan_epoch += 1
 
     def _ensure_transfers(self):
@@ -469,14 +519,17 @@ class App:
         if missing:
             results = self.cloud.offline_lists([(stat, p) for p in missing])
             fetched_at = self.clock()
+            all_fetched = []
             with self.lock:
                 for p, res in zip(missing, results):
                     items = list(res.get("tasks") or [])
+                    all_fetched.extend(items)
                     pages = int(res.get("page_count") or 0) or -(-int(res.get("count") or 0) // OFFLINE_PAGE)
                     pages = min(max(pages, 1), SCAN_PAGES)
                     cached[p] = (items, pages)
                     if self.scan_epoch == epoch:
                         self.page_scans[(stat, p)] = (fetched_at, items, pages)
+            self._remember_tasks(all_fetched)
         return [cached[p] for p in range(start_page, end_page + 1) if p in cached]
 
     def _filter_offline_by_nas(self, state, nas_filter, page, words=""):
@@ -642,7 +695,7 @@ class App:
         if path == "/openapi.json":
             return apidocs.openapi()
         if path == "/api/offline":
-            page = max(1, min(int((query.get("page") or ["1"])[0]), 100))
+            page = max(1, min(int((query.get("page") or ["1"])[0]), SCAN_PAGES))
             words = (query.get("q") or [""])[0]
             nas_filter = (query.get("nas") or [""])[0].strip()
             if nas_filter not in ("", "all", "missing", "done"):
@@ -676,12 +729,13 @@ class App:
                 nas_states = self._offline_nas_states(tasks)
                 if nas_filter == "all":
                     extra["nas"] = "all"
+            self._remember_tasks(tasks)
             watched = {task["hash"]: task["status"] for task in self.watcher.snapshot()}
             return {"tasks": [offline_view(task, watched.get(task.get("info_hash")), nas_states.get(id(task)))
                               for task in tasks], **extra}
         if path == "/api/offline/content":
             order = _query_order(query)
-            task = self.cloud.find_offline(links.task_hash((query.get("hash") or [""])[0]))
+            task = self._find_offline_task(links.task_hash((query.get("hash") or [""])[0]))
             if task is None:
                 raise ValueError("最近的云下载任务里找不到它")
             listing = self._annotate_listing(self.cloud.offline_content(task, order))
@@ -834,7 +888,7 @@ class App:
         if path == "/api/offline/delete":
             hashes = links.task_hashes(body.get("hashes"))
             self.cloud.delete_offline(hashes, bool(body.get("files")))
-            self.forget_scans()
+            self.forget_scans(hashes)
             return {"count": len(hashes), "files": bool(body.get("files")), "forgotten": self.watcher.forget(hashes)}
         if path == "/api/local/delete":
             result = delete_local(self.profile_dir, links.download_ids(body.get("ids")), self.download_root)

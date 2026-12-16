@@ -59,6 +59,21 @@ class FakeNasCloud:
         self.transfer_opened += 1
         return self.transfer_opened == 1
 
+    def find_offline(self, info_hash, pages=5):
+        for page in self.done_pages[:pages]:
+            for task in page:
+                if task.get("info_hash") == info_hash:
+                    return task
+        return None
+
+    def offline_content(self, task, order=None):
+        return {
+            "kind": "drive",
+            "cid": str(task.get("file_id") or "0"),
+            "items": [{"id": "1", "name": task["name"], "pc": task.get("pick_code") or "pcdeep", "is_dir": False, "size": 100, "time": 1, "cid": ""}],
+            "result": {"n": task["name"], "pc": task.get("pick_code") or "pcdeep", "is_dir": False},
+        }
+
 
 class DummyWatcher:
     auto_single = True
@@ -255,6 +270,27 @@ class NasTrackingTests(unittest.TestCase):
         self.assertEqual(created, [{"url": client.TRANSFER_PAGE, "background": True}])
         keeper.tick()
         self.assertEqual(len(created), 1, "already open transfer page is not duplicated")
+
+    def test_deep_offline_task_beyond_page_5_opens_content_via_cache_and_deep_scan(self):
+        pages = [
+            [{"info_hash": f"p{p:02d}" + "a" * 37, "name": f"file-{p}.mkv", "status": 2,
+              "pick_code": f"pc{p}", "file_category": "1", "size": 100, "add_time": 1000 - p}]
+            for p in range(1, 9)
+        ]
+        deep_hash = pages[7][0]["info_hash"]  # sits on page 8 (> default 5 pages)
+        cloud = FakeNasCloud(pages, {})
+        self.assertIsNone(cloud.find_offline(deep_hash), "5-page lookup does not reach page 8")
+        app = server.App(cloud, DummyWatcher(), "115", auth.encode("Check123"), str(self.profile), download_root=self.downloads)
+
+        # 1. Cold deep lookup scans DONE pages 6..8 and finds the task
+        content = app.get("/api/offline/content", {"hash": [deep_hash]})
+        self.assertEqual(content["task"]["hash"], deep_hash)
+        self.assertEqual(content["items"][0]["name"], "file-8.mkv")
+
+        # 2. Subsequent lookup hits app.known_tasks in memory without scanning again
+        cloud.done_pages = []
+        cached_content = app.get("/api/offline/content", {"hash": [deep_hash]})
+        self.assertEqual(cached_content["task"]["hash"], deep_hash)
 
 
 if __name__ == "__main__":

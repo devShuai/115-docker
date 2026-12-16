@@ -15,11 +15,11 @@
       "size": 22015
     },
     "references/api.md": {
-      "sha256": "6c1b4531354921ec09c8f6217933cabcc2b63acc5a9cca8dfca0d8f9651f83be",
+      "sha256": "f78b9ad1499a6048e663d2cac5829803ceac34510f1c336956f00bc74e2d8467",
       "size": 30821
     },
     "references/openapi.json": {
-      "sha256": "05a7263f8f1c5c28cf910aa015b413ae821cc4ffd641e2580ed2c64b7e6f0b7b",
+      "sha256": "f587181c275c6557685520e9ee594c5f2e1394e2bb102c707849ff424d37a694",
       "size": 215606
     }
   }

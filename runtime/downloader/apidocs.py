@@ -97,7 +97,7 @@ SCHEMAS = {
     "offline": {"state": {"type": "string", "enum": ["recent", "running", "failed", "done", "all"], "default": "recent",
                           "description": "recent 为进行中、失败、已完成各取最新一页；其余对应 115 云下载的标签页，all 为不筛选"},
                 "page": {"type": "integer", "default": 1,
-                         "description": "服务端将页码限制在 1–100；省略 state 且 page>1 时按 all 翻页"},
+                         "description": "服务端将页码限制在 1–250；省略 state 且 page>1 时按 all 翻页"},
                 "q": {"type": "string", "maxLength": 100,
                       "description": "非空时搜索 state 对应列表里的全部任务（省略或 recent 时搜索全部任务）：名字包含 q（不区分大小写）"
                                      "或 info_hash 等于 q 的任务，按添加时间从新到旧，每页 30 个"},
