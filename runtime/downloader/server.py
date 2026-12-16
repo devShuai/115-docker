@@ -43,7 +43,7 @@ RECENT = ("running", "failed", "done")
 # Searching cloud tasks reads a whole list (115 has no task search): 30 tasks a page, five pages a round
 # trip, at most 100 pages. Paging and typing reuse a scan for a minute; adding or deleting starts over.
 OFFLINE_PAGE, SCAN_BATCH, SCAN_PAGES, SCAN_SECONDS = 30, 5, 100, 60
-INLINE_FOLDER_PROBES, MAX_SCAN_FOLDER_PROBES, MAX_NAS_BATCH = 24, 96, 50
+INLINE_FOLDER_PROBES, MAX_SCAN_FOLDER_PROBES, MAX_NAS_BATCH = 10, 20, 30
 TRANSFER_KEYS = {0: "downloading", 1: "paused", 2: "done", 3: "failed", 4: "waiting"}
 # 115 Browser initializes _remain_time_sec to 100000000 (~1157 days) before HTTP transfer starts.
 UNKNOWN_REMAIN = 100_000_000

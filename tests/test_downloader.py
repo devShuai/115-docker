@@ -524,6 +524,8 @@ const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const STATUS_SRC = %s;
 const ADD_SRC = %s;
+const BROWSE_SRC = %s;
+const LARGEST_SRC = %s;
 
 (async () => {
   let mode = "logged_out";
@@ -535,14 +537,34 @@ const ADD_SRC = %s;
     URLSearchParams,
     Date,
     Object,
+    Array,
+    Number,
     String,
     JSON,
     Promise,
+    setTimeout,
     encodeURIComponent,
     fetch: async (url, init) => {
       calls.push({ url, body: init && init.body ? String(init.body) : null });
       if (mode === "logged_out") {
-        return { text: async () => "<!doctype html><html>login</html>" };
+        return { status: 200, text: async () => "<!doctype html><html>login</html>" };
+      }
+      if (mode === "webapi_405") {
+        if (url.includes("webapi.115.com/files?")) {
+          return { status: 405, text: async () => "<!doctypehtml><html>waf</html>" };
+        }
+        if (url.includes("my.115.com/?ct=ajax&ac=nav")) {
+          return { status: 200, text: async () => JSON.stringify({ state: true, data: { user_id: 23312217 } }) };
+        }
+        if (url.includes("aps.115.com/natsort/files.php?")) {
+          return { status: 200, text: async () => JSON.stringify({
+            state: true, cid: "50", count: 1, path: [{ cid: "0", name: "根目录" }],
+            data: [{ fid: "99", cid: "50", n: "video.mkv", pc: "pcaps1", s: 4096, te: "1750248514" }]
+          }) };
+        }
+        if (url.includes("webapi.115.com/category/get")) {
+          return { status: 200, text: async () => JSON.stringify({ state: true, file_name: "Dir", pick_code: "pcd1" }) };
+        }
       }
       if (mode === "captcha_on_files") {
         if (url.includes("webapi.115.com/files")) {
@@ -567,6 +589,8 @@ const ADD_SRC = %s;
 
   const statusFn = vm.runInContext("(" + STATUS_SRC + ")", ctx);
   const addFn = vm.runInContext("(" + ADD_SRC + ")", ctx);
+  const browseFn = vm.runInContext("(" + BROWSE_SRC + ")", ctx);
+  const largestFn = vm.runInContext("(" + LARGEST_SRC + ")", ctx);
 
   // 1. Logged out -> logged_in: false, empty uid NOT cached
   const s0 = JSON.parse(JSON.stringify(await statusFn({})));
@@ -595,8 +619,25 @@ const ADD_SRC = %s;
   mode = "captcha_on_files";
   const s2 = JSON.parse(JSON.stringify(await statusFn({})));
   assert.deepEqual(s2, { logged_in: true, user_id: "888", bridge: true });
+
+  // 5. WAF HTTP 405 on webapi.115.com/files never claims login: false; trips circuit breaker & falls back to aps.115.com
+  delete win.__115dlAuth;
+  delete win.__115dlWebapiSkipUntil;
+  mode = "webapi_405";
+  calls.length = 0;
+  const b1 = JSON.parse(JSON.stringify(await browseFn({ cid: "50", offset: 0, order: null })));
+  assert.equal(b1.login, undefined, "WAF 405 must never falsely claim login: false");
+  assert.equal(b1.page.state, true);
+  assert.equal(b1.page.data[0].pc, "pcaps1");
+  assert.ok(win.__115dlWebapiSkipUntil > Date.now(), "webapi circuit breaker activated after HTTP 405");
+
+  calls.length = 0;
+  const fl = JSON.parse(JSON.stringify(await largestFn({ cids: ["50"] })));
+  assert.equal(fl.state, true);
+  assert.deepEqual(fl.folders["50"].top, { pc: "pcaps1", n: "video.mkv", s: 4096 });
+  assert.ok(!calls.some(c => c.url.includes("webapi.115.com/files?")), "circuit breaker skipped throttled webapi.115.com/files");
 })().catch((err) => { console.error(err); process.exit(1); });
-""" % (json.dumps(client.STATUS), json.dumps(client.ADD_OFFLINE))
+""" % (json.dumps(client.STATUS), json.dumps(client.ADD_OFFLINE), json.dumps(client.BROWSE_DRIVE), json.dumps(client.FOLDER_LARGEST))
         proc = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 

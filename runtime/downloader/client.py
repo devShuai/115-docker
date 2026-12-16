@@ -24,6 +24,8 @@ RUNNING, FAILED, DONE = 12, 9, 11
 _PRELUDE = r"""
   async function getJSON(url, init) {
     const response = await fetch(url, Object.assign({credentials: "include", cache: "no-store"}, init || {}));
+    const status = Number(response && response.status) || 0;
+    const throttled = status === 405 || status === 429 || status >= 500;
     const text = await response.text();
     try {
       const parsed = JSON.parse(text);
@@ -32,8 +34,13 @@ _PRELUDE = r"""
       }
       return parsed;
     } catch (error) {
-      delete window.__115dlAuth;
-      return {state: false, not_json: true};
+      if (throttled && String(url).includes("webapi.115.com/files?")) {
+        window.__115dlWebapiSkipUntil = Date.now() + 300000;
+      }
+      if (!throttled) {
+        delete window.__115dlAuth;
+      }
+      return {state: false, not_json: true, http_status: status, throttled};
     }
   }
   async function resolveUid() {
@@ -41,15 +48,17 @@ _PRELUDE = r"""
     const direct = String(window.USER_ID || window.user_id || "");
     if (direct && direct !== "0") return direct;
     const cached = window.__115dlAuth;
-    if (cached && cached.uid && (Date.now() - cached.at) < 15000) return cached.uid;
-    try {
-      const probe = await getJSON("https://webapi.115.com/files?aid=1&cid=0&offset=0&limit=1&format=json");
-      const resolved = (probe && probe.state && probe.uid) ? String(probe.uid) : "";
-      if (resolved && resolved !== "0") {
-        window.__115dlAuth = {uid: resolved, at: Date.now()};
-        return resolved;
-      }
-    } catch (error) {}
+    if (cached && cached.uid && (Date.now() - cached.at) < 30000) return cached.uid;
+    if (!(window.__115dlWebapiSkipUntil > Date.now())) {
+      try {
+        const probe = await getJSON("https://webapi.115.com/files?aid=1&cid=0&offset=0&limit=1&format=json");
+        const resolved = (probe && probe.state && probe.uid) ? String(probe.uid) : "";
+        if (resolved && resolved !== "0") {
+          window.__115dlAuth = {uid: resolved, at: Date.now()};
+          return resolved;
+        }
+      } catch (error) {}
+    }
     try {
       const nav = await getJSON("https://my.115.com/?ct=ajax&ac=nav");
       const navUid = (nav && nav.state && nav.data && (nav.data.user_id || nav.data.uid))
@@ -62,6 +71,32 @@ _PRELUDE = r"""
     delete window.__115dlAuth;
     return "";
   }
+  async function notJsonOutcome(resp, fallbackMsg) {
+    if (resp && resp.throttled) {
+      return {state: false, error: (fallbackMsg || "115 接口请求过快或暂时受限") + "（HTTP " + resp.http_status + "，请稍后重试）"};
+    }
+    try {
+      const nav = await getJSON("https://my.115.com/?ct=ajax&ac=nav");
+      if (nav && nav.state && nav.data && (nav.data.user_id || nav.data.uid)) {
+        const code = resp && resp.http_status ? "（HTTP " + resp.http_status + "）" : "";
+        return {state: false, error: (fallbackMsg || "115 接口暂时不可用") + code};
+      }
+    } catch (error) {}
+    return {login: false};
+  }
+  async function fetchFiles(qs) {
+    let primary = null;
+    if (!(window.__115dlWebapiSkipUntil > Date.now())) {
+      primary = await getJSON("https://webapi.115.com/files?" + qs);
+      if (primary && !primary.not_json && Number(primary.errNo || primary.errno) !== 20130827) {
+        return primary;
+      }
+    }
+    const natsortQs = qs.includes("natsort=") ? qs.replace(/natsort=0\b/, "natsort=1") : (qs + "&natsort=1");
+    const fallback = await getJSON("https://aps.115.com/natsort/files.php?" + natsortQs);
+    if (fallback && !fallback.not_json) return fallback;
+    return primary || fallback;
+  }
   const uid = await resolveUid();
   let signing = null;
   async function lixian(action, fields) {
@@ -69,7 +104,10 @@ _PRELUDE = r"""
     // one signature serves all the requests of a call.
     signing = signing || getJSON("/?ct=offline&ac=space&_=" + Date.now());
     const space = await signing;
-    if (!space.sign) return {state: false, login: space.not_json ? false : undefined, error: "无法获取云下载签名"};
+    if (!space.sign) {
+      if (space.not_json) return notJsonOutcome(space, "获取云下载签名失败");
+      return {state: false, error: "无法获取云下载签名"};
+    }
     const body = new URLSearchParams(fields);
     body.append("uid", uid);
     body.append("sign", space.sign);
@@ -77,13 +115,13 @@ _PRELUDE = r"""
     return getJSON("/web/lixian/?ct=lixian&ac=" + action, {method: "POST", body});
   }
   function listDrive(cid, offset, order) {
-    let url = "https://webapi.115.com/files?aid=1&cid=" + encodeURIComponent(cid) +
+    let qs = "aid=1&cid=" + encodeURIComponent(cid) +
       "&offset=" + (offset || 0) + "&show_dir=1&limit=1150&format=json";
     // custom_order=1 applies this order to this request only; 115 keeps the order
     // the person chose for the folder in the drive.
-    if (order) url += "&custom_order=1&o=" + encodeURIComponent(order.o) + "&asc=" + (order.asc ? 1 : 0) +
+    if (order) qs += "&custom_order=1&o=" + encodeURIComponent(order.o) + "&asc=" + (order.asc ? 1 : 0) +
       "&fc_mix=" + order.fc_mix + "&natsort=" + order.natsort;
-    return getJSON(url);
+    return fetchFiles(qs);
   }
   async function folderId(parts) {
     if (!parts.length) return "0";
@@ -122,14 +160,15 @@ LIST_OFFLINE = _page_function("""
 BROWSE_DRIVE = _page_function("""
   if (!uid) return {login: false};
   const page = await listDrive(args.cid, args.offset, args.order);
-  return page.not_json ? {login: false} : {page, folder: await folderItem(args.cid)};""")
+  if (page.not_json) return {page: await notJsonOutcome(page, "读取网盘目录失败"), folder: null};
+  return {page, folder: await folderItem(args.cid)};""")
 OPEN_PATH = _page_function("""
   if (!uid) return {login: false};
   const name = args.parts[args.parts.length - 1];
   const parent = await folderId(args.parts.slice(0, -1));
   if (parent === null) return {missing: true};
   const page = await listDrive(parent, 0, args.order);
-  if (page.not_json) return {login: false};
+  if (page.not_json) return {page: await notJsonOutcome(page, "读取网盘目录失败"), folder: null};
   const entry = (page.data || []).find(item => item.n === name);
   if (entry && !entry.fid) return {page: await listDrive(String(entry.cid), 0, args.order), folder: {n: entry.n, pc: entry.pc}};
   if (entry) return {page, folder: await folderItem(parent), focus: name};
@@ -139,10 +178,10 @@ OPEN_PATH = _page_function("""
 FOLDER_RESULT = _page_function("""
   if (!uid) return {login: false};
   const info = await getJSON("https://webapi.115.com/category/get?cid=" + encodeURIComponent(args.cid));
-  if (info.not_json) return {login: false};
-  if (info.file_name === args.name && info.pick_code)
+  if (!info.not_json && info.file_name === args.name && info.pick_code)
     return {item: {n: info.file_name, pc: info.pick_code, fid: "", cid: args.cid}};
   const page = await listDrive(args.cid);
+  if (page.not_json) return notJsonOutcome(page, "读取云下载结果目录失败");
   const entry = (page.data || []).find(item => item.n === args.name);
   return entry ? {item: {n: entry.n, pc: entry.pc, fid: entry.fid || "", cid: entry.cid || ""}} : {missing: true};""")
 DOWNLOAD = _page_function("""
@@ -157,7 +196,7 @@ SEARCH_DRIVE = _page_function("""
   const query = new URLSearchParams({aid: "1", cid: args.cid || "0", search_value: args.q, offset: String(args.offset || 0),
                                      limit: String(args.limit), show_dir: "1", format: "json"});
   const page = await getJSON("https://webapi.115.com/files/search?" + query);
-  return page.not_json ? {login: false} : page;""")
+  return page.not_json ? notJsonOutcome(page, "搜索网盘失败") : page;""")
 SEARCH_LIMIT = 100
 SHARE_LIST = _page_function("""
   const query = new URLSearchParams({share_code: args.share_code, receive_code: args.receive_code,
@@ -178,21 +217,21 @@ DELETE_FILES = _page_function("""
   if (args.pid) body.append("pid", args.pid);
   body.append("ignore_warn", "1");
   const result = await getJSON("https://webapi.115.com/rb/delete", {method: "POST", body});
-  return result.not_json ? {login: false} : result;""")
+  return result.not_json ? notJsonOutcome(result, "删除网盘文件失败") : result;""")
 # The offline plugin's task_del: hash[0], hash[1], ...; flag=1 also deletes what the tasks saved in the drive.
 DELETE_OFFLINE = _page_function("""
   if (!uid) return {login: false};
   const fields = {flag: args.files ? "1" : "0"};
   args.hashes.forEach((hash, index) => { fields["hash[" + index + "]"] = hash; });
   const result = await lixian("task_del", fields);
-  return result.not_json ? {login: false} : result;""")
+  return result.not_json ? notJsonOutcome(result, "删除云下载任务失败") : result;""")
 # Playback, read-only. webapi files/video gives 115's transcoded HLS (video_url, a master playlist on 115.com)
 # and the original file (origin_file_url, on 115's CDN). The master playlist needs the login cookies, so the page
 # reads it (same origin); the variant playlists, segments and the original file only need the browser's User-Agent.
 VIDEO = _page_function("""
   if (!uid) return {login: false};
   const v = await getJSON("https://webapi.115.com/files/video?pickcode=" + encodeURIComponent(args.pc) + "&share_id=0&local=1");
-  if (v.not_json) return {login: false};
+  if (v.not_json) return notJsonOutcome(v, "读取视频信息失败");
   if (!v.state) return v;
   let master = "", masterError = "";
   if (v.video_url) {
@@ -210,22 +249,27 @@ FOLDER_VIDEOS = _page_function("""
   if (!uid) return {login: false};
   const query = new URLSearchParams({aid: "1", cid: args.cid, type: "4", show_dir: "0", offset: "0", limit: "100",
                                      format: "json", custom_order: "1", o: "file_size", asc: "0", fc_mix: "0", natsort: "0"});
-  const page = await getJSON("https://webapi.115.com/files?" + query);
-  if (page.not_json) return {login: false};
+  const page = await fetchFiles(query.toString());
+  if (page.not_json) return notJsonOutcome(page, "读取文件夹里的视频失败");
   return {state: !!page.state, error: page.error || "", items: (page.data || []).filter(item => item.pc && item.fid)
     .map(item => ({pc: item.pc, name: item.n || "", size: Number(item.s) || 0, duration: Number(item.play_long) || 0}))};""")
 # Largest single file anywhere inside each folder (show_dir=0 flattens nested subdirectories, sorted by file_size desc).
+# Keep concurrency low (2 at a time) so 115's WAF never rate-limits file queries.
 FOLDER_LARGEST = _page_function("""
   if (!uid) return {login: false};
   const folders = {};
   const list = Array.isArray(args.cids) ? args.cids : [];
-  for (let start = 0; start < list.length; start += 8) {
-    const chunk = list.slice(start, start + 8);
+  let aborted = false;
+  for (let start = 0; start < list.length && !aborted; start += 2) {
+    if (start > 0 && typeof setTimeout === "function") {
+      await new Promise(resolve => setTimeout(resolve, 60));
+    }
+    const chunk = list.slice(start, start + 2);
     const batch = await Promise.all(chunk.map(async cid => {
       const query = new URLSearchParams({aid: "1", cid: String(cid), show_dir: "0", offset: "0", limit: "1",
                                          format: "json", custom_order: "1", o: "file_size", asc: "0", fc_mix: "0", natsort: "0"});
-      const page = await getJSON("https://webapi.115.com/files?" + query);
-      if (!page || page.not_json) return [String(cid), {login: false}];
+      const page = await fetchFiles(query.toString());
+      if (!page || page.not_json) return [String(cid), {ok: false, throttled: !!(page && page.throttled)}];
       const top = (page.state && Array.isArray(page.data) && page.data[0]) || null;
       return [String(cid), {
         ok: !!page.state,
@@ -234,7 +278,7 @@ FOLDER_LARGEST = _page_function("""
       }];
     }));
     for (const [cid, info] of batch) {
-      if (info.login === false) return {login: false};
+      if (info.throttled) aborted = true;
       folders[cid] = info;
     }
   }

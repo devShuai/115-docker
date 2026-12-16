@@ -238,7 +238,8 @@ def drive_listing(page, order=None):
         item = drive_item(entry)
         items.append({"id": str(entry.get("fid") or entry.get("cid")), "name": item["n"], "pc": item["pc"],
                       "is_dir": item["is_dir"], "size": 0 if item["is_dir"] else _size(entry.get("s")),
-                      "time": _size(entry.get("tp")), "cid": str(entry.get("cid")) if item["is_dir"] else ""})
+                      "time": _size(entry.get("tp") or entry.get("te")) or _epoch(entry.get("t")),
+                      "cid": str(entry.get("cid")) if item["is_dir"] else ""})
     offset = _size(page.get("offset"))
     count = _size(page.get("count")) or offset + len(items)
     # truncated: more entries follow; the page asks for them with the next offset.
