@@ -2,6 +2,14 @@
 
 版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)：主版本号.次版本号.修订号。镜像标签的含义见 README 的“版本与发布”。
 
+## v1.6.5 - 2026-12-17
+
+### 修复
+
+- 修复批量扫描或搜索大量历史云下载任务触发 `115.com/web/lixian/` 网关限流（返回 HTTP 405 非 JSON 页面）时接口报「读取云下载任务失败」的问题：
+  - `task_lists` 与 `task_del` 在 `/web/lixian/` 触发限流时自动开启 5 分钟熔断并无缝回退至 `https://lixian.115.com/lixian/?ct=lixian&ac=`，避免网关 405 导致云下载页不可用（`add_task_urls` 保持走 `/web/lixian/`）。
+  - `LIST_OFFLINE` 将批量翻页请求收敛为每批 4 页并加入间隔保护，同时让全量搜索（`_scan`）与按 NAS 状态筛选共用分页缓存（`page_scans`），显著降低对上游接口的瞬时并发压力。
+
 ## v1.6.4 - 2026-12-17
 
 ### 修复
