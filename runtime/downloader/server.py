@@ -393,13 +393,11 @@ class App:
                 kept, epoch = self.scans.get(stat), self.scan_epoch
             if kept and self.clock() - kept[0] < SCAN_SECONDS:
                 return kept[1]
-            first = self.cloud.offline_tasks(1, stat)
-            tasks = list(first.get("tasks") or [])
-            pages = int(first.get("page_count") or 0) or -(-int(first.get("count") or 0) // OFFLINE_PAGE)
-            pages = min(max(pages, 1), SCAN_PAGES)
+            first = self._cached_offline_batch(stat, 1, 1)
+            tasks, pages = (list(first[0][0]), first[0][1]) if first else ([], 1)
             for start in range(2, pages + 1, SCAN_BATCH):
-                for result in self.cloud.offline_lists([(stat, page) for page in range(start, min(start + SCAN_BATCH, pages + 1))]):
-                    tasks.extend(result.get("tasks") or [])
+                for batch_tasks, _ in self._cached_offline_batch(stat, start, min(start + SCAN_BATCH - 1, pages)):
+                    tasks.extend(batch_tasks)
             seen, unique = set(), []
             # Tasks added while reading shift the pages, so one can come twice.
             for task in sorted(tasks, key=lambda task: -_number(task.get("add_time"))):

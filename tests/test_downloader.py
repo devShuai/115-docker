@@ -527,6 +527,7 @@ const ADD_SRC = %s;
 const BROWSE_SRC = %s;
 const LARGEST_SRC = %s;
 const VIDEOS_SRC = %s;
+const LIST_OFFLINE_SRC = %s;
 
 (async () => {
   let mode = "logged_out";
@@ -570,6 +571,12 @@ const VIDEOS_SRC = %s;
         if (url.includes("webapi.115.com/category/get")) {
           return { status: 200, text: async () => JSON.stringify({ state: true, file_name: "Dir", pick_code: "pcd1" }) };
         }
+        if (url.startsWith("/web/lixian/?ct=lixian&ac=task_lists")) {
+          return { status: 405, text: async () => "<!doctypehtml><html>waf</html>" };
+        }
+        if (url.startsWith("https://lixian.115.com/lixian/?ct=lixian&ac=task_lists")) {
+          return { status: 200, text: async () => JSON.stringify({ state: true, count: 1, page_count: 1, tasks: [{ info_hash: "h1", name: "t1", status: 2 }] }) };
+        }
       }
       if (mode === "captcha_on_files") {
         if (url.includes("webapi.115.com/files")) {
@@ -583,10 +590,10 @@ const VIDEOS_SRC = %s;
         return { text: async () => JSON.stringify({ state: true, uid: 23312217 }) };
       }
       if (url.includes("ct=offline&ac=space")) {
-        return { text: async () => JSON.stringify({ state: true, sign: "sig1", time: 1700000000 }) };
+        return { status: 200, text: async () => JSON.stringify({ state: true, sign: "sig1", time: 1700000000 }) };
       }
       if (url.includes("ct=lixian&ac=add_task_urls")) {
-        return { text: async () => JSON.stringify(mode === "expired_99" ? { state: false, errNo: 99 } : { state: true }) };
+        return { status: 200, text: async () => JSON.stringify(mode === "expired_99" ? { state: false, errNo: 99 } : { state: true }) };
       }
       return { text: async () => JSON.stringify({ state: false }) };
     },
@@ -597,6 +604,7 @@ const VIDEOS_SRC = %s;
   const browseFn = vm.runInContext("(" + BROWSE_SRC + ")", ctx);
   const largestFn = vm.runInContext("(" + LARGEST_SRC + ")", ctx);
   const videosFn = vm.runInContext("(" + VIDEOS_SRC + ")", ctx);
+  const listOfflineFn = vm.runInContext("(" + LIST_OFFLINE_SRC + ")", ctx);
 
   // 1. Logged out -> logged_in: false, empty uid NOT cached
   const s0 = JSON.parse(JSON.stringify(await statusFn({})));
@@ -629,6 +637,7 @@ const VIDEOS_SRC = %s;
   // 5. WAF HTTP 405 on webapi.115.com/files never claims login: false; trips circuit breaker & falls back to aps.115.com
   delete win.__115dlAuth;
   delete win.__115dlWebapiSkipUntil;
+  delete win.__115dlWebLixianSkipUntil;
   mode = "webapi_405";
   calls.length = 0;
   const b1 = JSON.parse(JSON.stringify(await browseFn({ cid: "50", offset: 0, order: null })));
@@ -649,6 +658,24 @@ const VIDEOS_SRC = %s;
   assert.equal(fv.state, true);
   assert.equal(fv.items[0].pc, "pcaps1");
   assert.equal(fv.items[1].pc, "pcsml");
+
+  // 6. WAF HTTP 405 on /web/lixian/?ct=lixian&ac=task_lists trips circuit breaker & falls back to lixian.115.com
+  calls.length = 0;
+  const lo1 = JSON.parse(JSON.stringify(await listOfflineFn({ lists: [{ page: 1, stat: 11 }] })));
+  assert.equal(lo1.state, true);
+  assert.equal(lo1.lists[0].tasks[0].info_hash, "h1");
+  assert.ok(win.__115dlWebLixianSkipUntil > Date.now(), "web/lixian circuit breaker activated after HTTP 405");
+
+  calls.length = 0;
+  const lo2 = JSON.parse(JSON.stringify(await listOfflineFn({ lists: [{ page: 2, stat: 11 }] })));
+  assert.equal(lo2.state, true);
+  assert.ok(!calls.some(c => c.url.startsWith("/web/lixian/")), "circuit breaker skipped throttled /web/lixian/");
+
+  // add_task_urls still uses /web/lixian/ (never lixian.115.com)
+  calls.length = 0;
+  const a2 = JSON.parse(JSON.stringify(await addFn({ urls: ["magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], folder: "" })));
+  assert.equal(a2.state, true);
+  assert.ok(calls.some(c => c.url.startsWith("/web/lixian/?ct=lixian&ac=add_task_urls")));
 })().catch((err) => { console.error(err); process.exit(1); });
 """ % (
             json.dumps(client.STATUS),
@@ -656,6 +683,7 @@ const VIDEOS_SRC = %s;
             json.dumps(client.BROWSE_DRIVE),
             json.dumps(client.FOLDER_LARGEST),
             json.dumps(client.FOLDER_VIDEOS),
+            json.dumps(client.LIST_OFFLINE),
         )
         proc = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, proc.stderr)

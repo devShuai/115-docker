@@ -37,6 +37,9 @@ _PRELUDE = r"""
       if (throttled && String(url).includes("webapi.115.com/files?")) {
         window.__115dlWebapiSkipUntil = Date.now() + 300000;
       }
+      if (throttled && String(url).includes("/web/lixian/")) {
+        window.__115dlWebLixianSkipUntil = Date.now() + 300000;
+      }
       if (!throttled) {
         delete window.__115dlAuth;
       }
@@ -108,11 +111,25 @@ _PRELUDE = r"""
       if (space.not_json) return notJsonOutcome(space, "获取云下载签名失败");
       return {state: false, error: "无法获取云下载签名"};
     }
-    const body = new URLSearchParams(fields);
-    body.append("uid", uid);
-    body.append("sign", space.sign);
-    body.append("time", space.time);
-    return getJSON("/web/lixian/?ct=lixian&ac=" + action, {method: "POST", body});
+    const makeBody = () => {
+      const body = new URLSearchParams(fields);
+      body.append("uid", uid);
+      body.append("sign", space.sign);
+      body.append("time", space.time);
+      return body;
+    };
+    const canFallback = action === "task_lists" || action === "task_del";
+    let primary = null;
+    if (!canFallback || !(window.__115dlWebLixianSkipUntil > Date.now())) {
+      primary = await getJSON("/web/lixian/?ct=lixian&ac=" + action, {method: "POST", body: makeBody()});
+      if (!primary.not_json) return primary;
+    }
+    if (canFallback) {
+      const fallback = await getJSON("https://lixian.115.com/lixian/?ct=lixian&ac=" + action, {method: "POST", body: makeBody()});
+      if (!fallback.not_json) return fallback;
+      return notJsonOutcome(primary || fallback, action === "task_del" ? "删除云下载任务失败" : "读取云下载任务失败");
+    }
+    return primary.not_json ? notJsonOutcome(primary, "操作云下载任务失败") : primary;
   }
   function listDrive(cid, offset, order) {
     let qs = "aid=1&cid=" + encodeURIComponent(cid) +
@@ -151,12 +168,23 @@ ADD_OFFLINE = _page_function("""
   return lixian("add_task_urls", fields);""")
 LIST_OFFLINE = _page_function("""
   if (!uid) return {login: false};
-  const pages = await Promise.all(args.lists.map(list => {
-    const fields = {page: String(list.page || 1)};
-    if (list.stat) fields.stat = String(list.stat);
-    return lixian("task_lists", fields);
-  }));
-  return pages.find(page => !page.state) || {state: true, lists: pages};""")
+  const list = Array.isArray(args.lists) ? args.lists : [];
+  const pages = [];
+  for (let start = 0; start < list.length; start += 4) {
+    if (start > 0 && typeof setTimeout === "function") {
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    const chunk = list.slice(start, start + 4);
+    const batch = await Promise.all(chunk.map(item => {
+      const fields = {page: String(item.page || 1)};
+      if (item.stat) fields.stat = String(item.stat);
+      return lixian("task_lists", fields);
+    }));
+    const failed = batch.find(page => !page.state);
+    if (failed) return failed;
+    pages.push(...batch);
+  }
+  return {state: true, lists: pages};""")
 BROWSE_DRIVE = _page_function("""
   if (!uid) return {login: false};
   const page = await listDrive(args.cid, args.offset, args.order);
