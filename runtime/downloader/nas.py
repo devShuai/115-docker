@@ -17,7 +17,9 @@ from urllib.parse import urlsplit
 SNAPSHOT_TTL = 5.0
 NEGATIVE_FOLDER_TTL = 120.0
 MAX_CACHED_FOLDERS = 10000
+FOLDER_CACHE_VERSION = 2
 _CHROME_PART = re.compile(r"^(.+)\.115chrome_\d+_\d+$", re.IGNORECASE)
+_DUP_SUFFIX = re.compile(r"\s+\(\d+\)(?=\.[^./\\]+$)")
 _TEMP_SUFFIXES = (".crdownload", ".cfg", ".part", ".tmp")
 
 
@@ -130,6 +132,9 @@ def build_snapshot(profile_dir, download_root):
                 low = fn.casefold()
                 done_name_sizes.add((low, sz))
                 done_names.add(low)
+                dedup_name = _DUP_SUFFIX.sub("", fn)
+                if dedup_name != fn:
+                    done_name_sizes.add((dedup_name.casefold(), sz))
                 if rel_parts:
                     non_empty_dirs.add(rel_parts[0].casefold())
 
@@ -213,8 +218,9 @@ class NasTracker:
             return
         try:
             raw = json.loads(self.cache_file.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                for cid, info in raw.items():
+            # Ignore unversioned v1 cache files (which could hold alphabetical first files from aps limit=1).
+            if isinstance(raw, dict) and raw.get("_v") == FOLDER_CACHE_VERSION and isinstance(raw.get("folders"), dict):
+                for cid, info in raw["folders"].items():
                     if isinstance(cid, str) and cid.isdigit() and isinstance(info, dict) and (info.get("pc") or info.get("n")):
                         self._folders[cid] = {
                             "pc": str(info.get("pc") or ""),
@@ -231,10 +237,11 @@ class NasTracker:
         if len(self._folders) > MAX_CACHED_FOLDERS:
             kept = sorted(self._folders.items(), key=lambda pair: pair[1].get("t", 0), reverse=True)[:MAX_CACHED_FOLDERS]
             self._folders = dict(kept)
+        payload = {"_v": FOLDER_CACHE_VERSION, "folders": self._folders}
         try:
             self.cache_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.cache_file.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(self._folders, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
             os.replace(tmp, self.cache_file)
         except OSError:
             pass

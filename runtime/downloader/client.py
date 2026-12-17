@@ -247,14 +247,16 @@ VIDEO = _page_function("""
 # The videos in a folder (type=4 = video), biggest first: a downloaded movie is often a folder.
 FOLDER_VIDEOS = _page_function("""
   if (!uid) return {login: false};
-  const query = new URLSearchParams({aid: "1", cid: args.cid, type: "4", show_dir: "0", offset: "0", limit: "100",
+  const query = new URLSearchParams({aid: "1", cid: args.cid, type: "4", show_dir: "0", offset: "0", limit: "1150",
                                      format: "json", custom_order: "1", o: "file_size", asc: "0", fc_mix: "0", natsort: "0"});
   const page = await fetchFiles(query.toString());
   if (page.not_json) return notJsonOutcome(page, "读取文件夹里的视频失败");
   return {state: !!page.state, error: page.error || "", items: (page.data || []).filter(item => item.pc && item.fid)
-    .map(item => ({pc: item.pc, name: item.n || "", size: Number(item.s) || 0, duration: Number(item.play_long) || 0}))};""")
-# Largest single file anywhere inside each folder (show_dir=0 flattens nested subdirectories, sorted by file_size desc).
-# Keep concurrency low (2 at a time) so 115's WAF never rate-limits file queries.
+    .map(item => ({pc: item.pc, name: item.n || "", size: Number(item.s) || 0, duration: Number(item.play_long) || 0}))
+    .sort((a, b) => b.size - a.size).slice(0, 100)};""")
+# Largest single file anywhere inside each folder (show_dir=0 flattens nested subdirectories).
+# Always scan up to 1150 files and take the true maximum by byte size in JS, because the aps.115.com
+# natsort fallback sorts by filename instead of file_size (which would otherwise put a small '18+...' promo first).
 FOLDER_LARGEST = _page_function("""
   if (!uid) return {login: false};
   const folders = {};
@@ -266,15 +268,24 @@ FOLDER_LARGEST = _page_function("""
     }
     const chunk = list.slice(start, start + 2);
     const batch = await Promise.all(chunk.map(async cid => {
-      const query = new URLSearchParams({aid: "1", cid: String(cid), show_dir: "0", offset: "0", limit: "1",
+      const query = new URLSearchParams({aid: "1", cid: String(cid), show_dir: "0", offset: "0", limit: "1150",
                                          format: "json", custom_order: "1", o: "file_size", asc: "0", fc_mix: "0", natsort: "0"});
       const page = await fetchFiles(query.toString());
       if (!page || page.not_json) return [String(cid), {ok: false, throttled: !!(page && page.throttled)}];
-      const top = (page.state && Array.isArray(page.data) && page.data[0]) || null;
+      let top = null;
+      if (page.state && Array.isArray(page.data)) {
+        for (const item of page.data) {
+          if (!item || !item.fid || (!item.pc && !item.n)) continue;
+          const sz = Number(item.s) || 0;
+          if (!top || sz > top.s) {
+            top = {pc: String(item.pc || ""), n: String(item.n || ""), s: sz};
+          }
+        }
+      }
       return [String(cid), {
         ok: !!page.state,
         count: Number(page.count) || 0,
-        top: top && (top.pc || top.n) ? {pc: String(top.pc || ""), n: String(top.n || ""), s: Number(top.s) || 0} : null
+        top
       }];
     }));
     for (const [cid, info] of batch) {

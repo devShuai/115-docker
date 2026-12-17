@@ -292,6 +292,36 @@ class NasTrackingTests(unittest.TestCase):
         cached_content = app.get("/api/offline/content", {"hash": [deep_hash]})
         self.assertEqual(cached_content["task"]["hash"], deep_hash)
 
+    def test_v1_poisoned_folder_cache_discarded_and_chromium_duplicate_filename_matches_size(self):
+        # Legacy unversioned v1 cache holding a poisoned small promo file from aps limit=1
+        cache_path = self.profile / "115-folder-max.json"
+        cache_path.write_text(
+            json.dumps({"101": {"pc": "pcsml", "n": "18+promo.mp4", "s": 2001226, "t": 1700000000}}),
+            encoding="utf-8",
+        )
+        # Chromium duplicate download filename on disk: "dup_movie (1).mp4" (6000 bytes)
+        (self.downloads / "dup_movie (1).mp4").write_bytes(b"f" * 6000)
+
+        tracker = nas.NasTracker(self.profile, lambda: self.downloads)
+        self.assertEqual(tracker.get_cached_folder("101"), (False, None), "unversioned v1 cache must be discarded")
+
+        snap = tracker.snapshot()
+        self.assertEqual(snap.file_state("pcunknown", "dup_movie.mp4", 6000), "done")
+        self.assertEqual(snap.file_state("pcunknown", "dup_movie.mp4", 6001), "none")
+
+        cloud = FakeNasCloud([], {"101": {"pc": "pcfeat101", "n": "main_feature.mkv", "s": 9000}})
+        resolved = tracker.resolve_folders(cloud, ["101"])
+        self.assertEqual(resolved["101"]["pc"], "pcfeat101")
+        saved = json.loads(cache_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved.get("_v"), nas.FOLDER_CACHE_VERSION)
+        self.assertEqual(saved["folders"]["101"]["pc"], "pcfeat101")
+
+        # Reloading from v2 cache keeps the valid entry without hitting cloud again
+        reloaded = nas.NasTracker(self.profile, lambda: self.downloads)
+        hit, info = reloaded.get_cached_folder("101")
+        self.assertTrue(hit)
+        self.assertEqual(info["pc"], "pcfeat101")
+
 
 if __name__ == "__main__":
     unittest.main()

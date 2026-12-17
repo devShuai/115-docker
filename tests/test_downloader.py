@@ -526,6 +526,7 @@ const STATUS_SRC = %s;
 const ADD_SRC = %s;
 const BROWSE_SRC = %s;
 const LARGEST_SRC = %s;
+const VIDEOS_SRC = %s;
 
 (async () => {
   let mode = "logged_out";
@@ -558,8 +559,12 @@ const LARGEST_SRC = %s;
         }
         if (url.includes("aps.115.com/natsort/files.php?")) {
           return { status: 200, text: async () => JSON.stringify({
-            state: true, cid: "50", count: 1, path: [{ cid: "0", name: "根目录" }],
-            data: [{ fid: "99", cid: "50", n: "video.mkv", pc: "pcaps1", s: 4096, te: "1750248514" }]
+            state: true, cid: "50", count: 2, path: [{ cid: "0", name: "根目录" }],
+            // aps.115.com ignores o=file_size and returns natural-filename order ("18+..." promo before "4k@..." feature)
+            data: [
+              { fid: "98", cid: "50", n: "18+promo.mp4", pc: "pcsml", s: 2001226, te: "1750248514" },
+              { fid: "99", cid: "50", n: "4k@feature.mkv", pc: "pcaps1", s: 2707784916, te: "1750248514" },
+            ]
           }) };
         }
         if (url.includes("webapi.115.com/category/get")) {
@@ -591,6 +596,7 @@ const LARGEST_SRC = %s;
   const addFn = vm.runInContext("(" + ADD_SRC + ")", ctx);
   const browseFn = vm.runInContext("(" + BROWSE_SRC + ")", ctx);
   const largestFn = vm.runInContext("(" + LARGEST_SRC + ")", ctx);
+  const videosFn = vm.runInContext("(" + VIDEOS_SRC + ")", ctx);
 
   // 1. Logged out -> logged_in: false, empty uid NOT cached
   const s0 = JSON.parse(JSON.stringify(await statusFn({})));
@@ -628,16 +634,29 @@ const LARGEST_SRC = %s;
   const b1 = JSON.parse(JSON.stringify(await browseFn({ cid: "50", offset: 0, order: null })));
   assert.equal(b1.login, undefined, "WAF 405 must never falsely claim login: false");
   assert.equal(b1.page.state, true);
-  assert.equal(b1.page.data[0].pc, "pcaps1");
+  assert.equal(b1.page.data.length, 2);
   assert.ok(win.__115dlWebapiSkipUntil > Date.now(), "webapi circuit breaker activated after HTTP 405");
 
+  // Even when aps.115.com ignores o=file_size and returns small promo first, FOLDER_LARGEST & FOLDER_VIDEOS select true max size!
   calls.length = 0;
   const fl = JSON.parse(JSON.stringify(await largestFn({ cids: ["50"] })));
   assert.equal(fl.state, true);
-  assert.deepEqual(fl.folders["50"].top, { pc: "pcaps1", n: "video.mkv", s: 4096 });
+  assert.deepEqual(fl.folders["50"].top, { pc: "pcaps1", n: "4k@feature.mkv", s: 2707784916 });
+  assert.ok(calls[0].url.includes("limit=1150"), "FOLDER_LARGEST queries limit=1150 so aps fallback sees all files");
   assert.ok(!calls.some(c => c.url.includes("webapi.115.com/files?")), "circuit breaker skipped throttled webapi.115.com/files");
+
+  const fv = JSON.parse(JSON.stringify(await videosFn({ cid: "50" })));
+  assert.equal(fv.state, true);
+  assert.equal(fv.items[0].pc, "pcaps1");
+  assert.equal(fv.items[1].pc, "pcsml");
 })().catch((err) => { console.error(err); process.exit(1); });
-""" % (json.dumps(client.STATUS), json.dumps(client.ADD_OFFLINE), json.dumps(client.BROWSE_DRIVE), json.dumps(client.FOLDER_LARGEST))
+""" % (
+            json.dumps(client.STATUS),
+            json.dumps(client.ADD_OFFLINE),
+            json.dumps(client.BROWSE_DRIVE),
+            json.dumps(client.FOLDER_LARGEST),
+            json.dumps(client.FOLDER_VIDEOS),
+        )
         proc = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
