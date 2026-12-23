@@ -316,11 +316,61 @@ class NasTrackingTests(unittest.TestCase):
         self.assertEqual(saved.get("_v"), nas.FOLDER_CACHE_VERSION)
         self.assertEqual(saved["folders"]["101"]["pc"], "pcfeat101")
 
-        # Reloading from v2 cache keeps the valid entry without hitting cloud again
+        # Reloading from v3 cache keeps the valid entry without hitting cloud again
         reloaded = nas.NasTracker(self.profile, lambda: self.downloads)
         hit, info = reloaded.get_cached_folder("101")
         self.assertTrue(hit)
         self.assertEqual(info["pc"], "pcfeat101")
+
+    def test_v2_cache_invalidated_and_sanitized_nfd_dup_renamed_large_files_and_throttled_unknown(self):
+        import unicodedata
+
+        # Legacy v2 cache (built when FOLDER_LARGEST used show_dir=0 and missed nested subdirs) is discarded
+        cache_path = self.profile / "115-folder-max.json"
+        cache_path.write_text(
+            json.dumps({"_v": 2, "folders": {"201": {"pc": "pcsml", "n": "cover.jpg", "s": 50000, "t": 1700000000}}}),
+            encoding="utf-8",
+        )
+        tracker = nas.NasTracker(self.profile, lambda: self.downloads)
+        self.assertEqual(tracker.get_cached_folder("201"), (False, None), "v2 cache must be invalidated by v3")
+
+        # 1. Duplicate suffix without space ("movie(1).mp4")
+        (self.downloads / "movie(1).mp4").write_bytes(b"x" * 7000)
+        # 2. Sanitized Windows/SMB unsafe chars (':' and '?' -> '_') + NFD Japanese filename on disk
+        nfd_name = unicodedata.normalize("NFD", "映画_タイトル_1.mkv")
+        (self.downloads / nfd_name).write_bytes(b"y" * 8100)
+        # 3. Large renamed/truncated video (>= 20 MiB) matched by exact byte size (use sparse file for speed)
+        large_size = nas.LARGE_SIZE_MATCH_MIN + 123456
+        large_path = self.downloads / "subdir" / "renamed_on_nas.mp4"
+        large_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(large_path, "wb") as fp:
+            fp.truncate(large_size)
+
+        snap = tracker.snapshot()
+        self.assertEqual(snap.file_state("pc1", "movie.mp4", 7000), "done")
+        self.assertEqual(snap.file_state("pc1", "movie.mp4", 0), "done")
+        nfc_cloud_name = unicodedata.normalize("NFC", "映画:タイトル?1.mkv")
+        self.assertEqual(snap.file_state("pc2", nfc_cloud_name, 8100), "done")
+        self.assertEqual(snap.file_state("pc3", "very_long_original_115_filename_truncated.mp4", large_size), "done")
+        self.assertEqual(snap.file_state("pc3", "very_long_original_115_filename_truncated.mp4", large_size + 1), "none")
+        # Nested directory name is recorded in non_empty_dirs
+        self.assertEqual(snap.folder_state(None, "subdir"), "done")
+
+        # 4. Throttled/unresolvable folder reports 'unknown' instead of falsely showing as 'none' (未下到 NAS)
+        class ThrottledCloud(FakeNasCloud):
+            def folder_largest(self, cids):
+                return {str(cid): {"ok": False, "throttled": True} for cid in cids}
+
+        done_pages = [[
+            {"info_hash": "t1" * 20, "name": "Throttled-Folder", "status": 2, "pick_code": "pct1",
+             "file_category": "0", "file_id": "301", "size": large_size, "add_time": 200},
+        ]]
+        app = server.App(ThrottledCloud(done_pages, {}), DummyWatcher(), "115", auth.encode("Check123"),
+                         str(self.profile), download_root=self.downloads)
+        res_all = app.get("/api/offline", {"state": ["done"], "page": ["1"]})
+        self.assertEqual(res_all["tasks"][0]["nas"], "unknown")
+        res_missing = app.get("/api/offline", {"state": ["done"], "nas": ["missing"]})
+        self.assertEqual(res_missing["tasks"], [], "throttled/unknown folder must not appear under nas=missing")
 
 
 if __name__ == "__main__":

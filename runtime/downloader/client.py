@@ -282,40 +282,76 @@ FOLDER_VIDEOS = _page_function("""
   return {state: !!page.state, error: page.error || "", items: (page.data || []).filter(item => item.pc && item.fid)
     .map(item => ({pc: item.pc, name: item.n || "", size: Number(item.s) || 0, duration: Number(item.play_long) || 0}))
     .sort((a, b) => b.size - a.size).slice(0, 100)};""")
-# Largest single file anywhere inside each folder (show_dir=0 flattens nested subdirectories).
-# Always scan up to 1150 files and take the true maximum by byte size in JS, because the aps.115.com
-# natsort fallback sorts by filename instead of file_size (which would otherwise put a small '18+...' promo first).
+# Largest single file anywhere inside each folder (including nested subdirectories like BDMV/STREAM or Sub/).
+# Use show_dir=1 so subdirectories are visible and traverse them via bounded BFS, taking the true maximum
+# by byte size in JS (both webapi show_dir=0 without type= and aps.115.com natsort only list direct files
+# or sort alphabetically instead of by file_size).
 FOLDER_LARGEST = _page_function("""
   if (!uid) return {login: false};
   const folders = {};
   const list = Array.isArray(args.cids) ? args.cids : [];
+  const MAX_DEPTH = 4;
+  const MAX_SUBDIRS = 16;
+  const MAX_PAGES = 4;
   let aborted = false;
+  async function scanFolder(rootCid) {
+    const queue = [{cid: String(rootCid), depth: 0}];
+    const visited = new Set([String(rootCid)]);
+    let top = null;
+    let totalCount = 0;
+    let scannedDirs = 0;
+    while (queue.length > 0) {
+      const current = queue.shift();
+      let offset = 0;
+      let pagesRead = 0;
+      while (pagesRead < MAX_PAGES) {
+        if (scannedDirs > 0 || pagesRead > 0) {
+          if (typeof setTimeout === "function") {
+            await new Promise(resolve => setTimeout(resolve, 40));
+          }
+        }
+        const query = new URLSearchParams({aid: "1", cid: current.cid, show_dir: "1", offset: String(offset), limit: "1150",
+                                           format: "json", custom_order: "1", o: "file_size", asc: "0", fc_mix: "0", natsort: "0"});
+        const page = await fetchFiles(query.toString());
+        if (!page || page.not_json || !page.state) {
+          return {ok: false, throttled: !!(page && page.throttled)};
+        }
+        const rows = Array.isArray(page.data) ? page.data : [];
+        if (pagesRead === 0) totalCount += Number(page.count) || rows.length;
+        for (const item of rows) {
+          if (!item) continue;
+          if (item.fid) {
+            if (!item.pc && !item.n) continue;
+            const sz = Number(item.s) || 0;
+            if (!top || sz > top.s) {
+              top = {pc: String(item.pc || ""), n: String(item.n || ""), s: sz};
+            }
+          } else if (item.cid && current.depth < MAX_DEPTH && visited.size < MAX_SUBDIRS + 1) {
+            const subCid = String(item.cid);
+            if (subCid !== "0" && !visited.has(subCid)) {
+              visited.add(subCid);
+              queue.push({cid: subCid, depth: current.depth + 1});
+            }
+          }
+        }
+        pagesRead += 1;
+        const pageCount = Number(page.count) || 0;
+        const nextOffset = offset + rows.length;
+        // Only paginate past 1150 entries when the server didn't guarantee file_size descending order.
+        const sizeSorted = page.order === "file_size" && Number(page.is_asc) === 0;
+        if (sizeSorted || rows.length < 1150 || nextOffset >= pageCount) break;
+        offset = nextOffset;
+      }
+      scannedDirs += 1;
+    }
+    return {ok: true, count: totalCount, top};
+  }
   for (let start = 0; start < list.length && !aborted; start += 2) {
     if (start > 0 && typeof setTimeout === "function") {
       await new Promise(resolve => setTimeout(resolve, 60));
     }
     const chunk = list.slice(start, start + 2);
-    const batch = await Promise.all(chunk.map(async cid => {
-      const query = new URLSearchParams({aid: "1", cid: String(cid), show_dir: "0", offset: "0", limit: "1150",
-                                         format: "json", custom_order: "1", o: "file_size", asc: "0", fc_mix: "0", natsort: "0"});
-      const page = await fetchFiles(query.toString());
-      if (!page || page.not_json) return [String(cid), {ok: false, throttled: !!(page && page.throttled)}];
-      let top = null;
-      if (page.state && Array.isArray(page.data)) {
-        for (const item of page.data) {
-          if (!item || !item.fid || (!item.pc && !item.n)) continue;
-          const sz = Number(item.s) || 0;
-          if (!top || sz > top.s) {
-            top = {pc: String(item.pc || ""), n: String(item.n || ""), s: sz};
-          }
-        }
-      }
-      return [String(cid), {
-        ok: !!page.state,
-        count: Number(page.count) || 0,
-        top
-      }];
-    }));
+    const batch = await Promise.all(chunk.map(async cid => [String(cid), await scanFolder(cid)]));
     for (const [cid, info] of batch) {
       if (info.throttled) aborted = true;
       folders[cid] = info;

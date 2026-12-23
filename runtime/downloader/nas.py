@@ -12,15 +12,32 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 from urllib.parse import urlsplit
 
 SNAPSHOT_TTL = 5.0
 NEGATIVE_FOLDER_TTL = 120.0
 MAX_CACHED_FOLDERS = 10000
-FOLDER_CACHE_VERSION = 2
+FOLDER_CACHE_VERSION = 3
+LARGE_SIZE_MATCH_MIN = 20 * 1024 * 1024  # 20 MiB: exact byte-size fallback for truncated/renamed videos
 _CHROME_PART = re.compile(r"^(.+)\.115chrome_\d+_\d+$", re.IGNORECASE)
-_DUP_SUFFIX = re.compile(r"\s+\(\d+\)(?=\.[^./\\]+$)")
+_DUP_SUFFIX = re.compile(r"\s*\(\d+\)(?=\.[^./\\]+$)")
+_FS_UNSAFE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+_SPACES = re.compile(r"\s+")
 _TEMP_SUFFIXES = (".crdownload", ".cfg", ".part", ".tmp")
+
+
+def _normalize_name(name):
+    return unicodedata.normalize("NFC", str(name or "")).strip().casefold()
+
+
+def _canonical_name(name):
+    norm = unicodedata.normalize("NFC", str(name or "")).strip()
+    if not norm:
+        return ""
+    norm = _FS_UNSAFE.sub("_", norm)
+    norm = _SPACES.sub(" ", norm).strip(" .")
+    return norm.casefold()
 
 
 def _extract_pick_code(url):
@@ -45,39 +62,57 @@ def _is_temp_file(filename):
 
 
 class NasSnapshot:
-    def __init__(self, done_pcs, downloading_pcs, done_name_sizes, done_names, downloading_names, non_empty_dirs):
+    def __init__(
+        self,
+        done_pcs,
+        downloading_pcs,
+        done_name_sizes,
+        done_names,
+        downloading_names,
+        non_empty_dirs,
+        done_canon_sizes=None,
+        done_large_sizes=None,
+    ):
         self.done_pcs = done_pcs
         self.downloading_pcs = downloading_pcs
         self.done_name_sizes = done_name_sizes
         self.done_names = done_names
         self.downloading_names = downloading_names
         self.non_empty_dirs = non_empty_dirs
+        self.done_canon_sizes = done_canon_sizes if done_canon_sizes is not None else set()
+        self.done_large_sizes = done_large_sizes if done_large_sizes is not None else set()
 
     def file_state(self, pc="", name="", size=0):
         """Return 'done', 'downloading', or 'none' for a single 115 file."""
         clean_pc = (pc or "").strip()
-        low_name = (name or "").strip().casefold()
+        low_name = _normalize_name(name)
+        canon_name = _canonical_name(name)
         try:
             byte_size = max(0, int(size or 0))
         except (TypeError, ValueError):
             byte_size = 0
         if clean_pc and clean_pc in self.done_pcs:
             return "done"
+        if (clean_pc and clean_pc in self.downloading_pcs) or (low_name and low_name in self.downloading_names):
+            return "downloading"
         if low_name:
             if byte_size > 0 and (low_name, byte_size) in self.done_name_sizes:
                 return "done"
+            if byte_size > 0 and canon_name and (canon_name, byte_size) in self.done_canon_sizes:
+                return "done"
             if byte_size == 0 and low_name in self.done_names:
                 return "done"
-        if (clean_pc and clean_pc in self.downloading_pcs) or (low_name and low_name in self.downloading_names):
-            return "downloading"
+        if byte_size >= LARGE_SIZE_MATCH_MIN and byte_size in self.done_large_sizes:
+            return "done"
         return "none"
 
     def folder_state(self, top, folder_name=""):
         """Return 'done', 'downloading', or 'none' for a folder given its largest file info."""
         if isinstance(top, dict) and (top.get("pc") or top.get("n")):
             return self.file_state(top.get("pc", ""), top.get("n", ""), top.get("s", 0))
-        low_dir = (folder_name or "").strip().casefold()
-        if low_dir and low_dir in self.non_empty_dirs:
+        low_dir = _normalize_name(folder_name)
+        canon_dir = _canonical_name(folder_name)
+        if (low_dir and low_dir in self.non_empty_dirs) or (canon_dir and canon_dir in self.non_empty_dirs):
             return "done"
         return "none"
 
@@ -86,10 +121,50 @@ def build_snapshot(profile_dir, download_root):
     done_pcs = set()
     downloading_pcs = set()
     done_name_sizes = set()
+    done_canon_sizes = set()
+    done_large_sizes = set()
     done_names = set()
     downloading_names = set()
+    downloading_paths = set()
     non_empty_dirs = set()
     disk_paths = set()
+
+    history_rows = []
+    if profile_dir:
+        database = next((path for path in (Path(profile_dir) / "Default/HistoryEx",
+                                           Path(profile_dir) / "Default/History") if path.is_file()), None)
+        if database is not None:
+            try:
+                conn = sqlite3.connect(f"file:{database}?mode=ro&immutable=1", uri=True)
+                try:
+                    try:
+                        history_rows = conn.execute(
+                            "SELECT d.target_path, d.total_bytes, d.state, u.url "
+                            "FROM downloads d LEFT JOIN downloads_url_chains u ON u.id = d.id "
+                            "WHERE d.state IN (0, 1)"
+                        ).fetchall()
+                    except sqlite3.OperationalError:
+                        history_rows = conn.execute(
+                            "SELECT target_path, total_bytes, state, '' FROM downloads WHERE state IN (0, 1)"
+                        ).fetchall()
+                finally:
+                    conn.close()
+            except (sqlite3.Error, OSError):
+                history_rows = []
+
+    for target_path, _total_bytes, state, url in history_rows:
+        if state != 0:
+            continue
+        pc = _extract_pick_code(url)
+        target = target_path or ""
+        name = Path(target).name if target else ""
+        low = _normalize_name(name)
+        if pc:
+            downloading_pcs.add(pc)
+        if low:
+            downloading_names.add(low)
+        if target:
+            downloading_paths.add(target)
 
     root = Path(download_root) if download_root else None
     resolved_root = None
@@ -111,11 +186,13 @@ def build_snapshot(profile_dir, download_root):
             for fn in files:
                 part_base = _partial_target_name(fn)
                 if part_base:
-                    downloading_names.add(part_base.casefold())
+                    downloading_names.add(_normalize_name(part_base))
                     continue
                 if _is_temp_file(fn):
                     continue
                 full_path = os.path.join(current_root, fn)
+                if full_path in downloading_paths:
+                    continue
                 try:
                     if os.path.islink(full_path):
                         target = Path(full_path).resolve()
@@ -129,73 +206,75 @@ def build_snapshot(profile_dir, download_root):
                 if sz <= 0:
                     continue
                 disk_paths.add(full_path)
-                low = fn.casefold()
+                low = _normalize_name(fn)
+                canon = _canonical_name(fn)
                 done_name_sizes.add((low, sz))
                 done_names.add(low)
+                if canon:
+                    done_canon_sizes.add((canon, sz))
+                if sz >= LARGE_SIZE_MATCH_MIN:
+                    done_large_sizes.add(sz)
                 dedup_name = _DUP_SUFFIX.sub("", fn)
                 if dedup_name != fn:
-                    done_name_sizes.add((dedup_name.casefold(), sz))
-                if rel_parts:
-                    non_empty_dirs.add(rel_parts[0].casefold())
+                    dedup_low = _normalize_name(dedup_name)
+                    dedup_canon = _canonical_name(dedup_name)
+                    done_name_sizes.add((dedup_low, sz))
+                    done_names.add(dedup_low)
+                    if dedup_canon:
+                        done_canon_sizes.add((dedup_canon, sz))
+                for part in rel_parts:
+                    p_low = _normalize_name(part)
+                    p_canon = _canonical_name(part)
+                    if p_low:
+                        non_empty_dirs.add(p_low)
+                    if p_canon:
+                        non_empty_dirs.add(p_canon)
 
-    if profile_dir:
-        database = next((path for path in (Path(profile_dir) / "Default/HistoryEx",
-                                           Path(profile_dir) / "Default/History") if path.is_file()), None)
-        if database is not None:
-            rows = []
+    for target_path, total_bytes, state, url in history_rows:
+        if state != 1 or not target_path:
+            continue
+        pc = _extract_pick_code(url)
+        target = target_path
+        name = Path(target).name
+        low = _normalize_name(name)
+        canon = _canonical_name(name)
+        on_disk = target in disk_paths
+        if not on_disk and resolved_root is not None:
             try:
-                conn = sqlite3.connect(f"file:{database}?mode=ro&immutable=1", uri=True)
+                cand = Path(target)
+                if not cand.is_symlink():
+                    real = cand.resolve()
+                    on_disk = real != resolved_root and real.is_relative_to(resolved_root) and real.is_file()
+            except OSError:
+                on_disk = False
+        elif not on_disk and resolved_root is None:
+            on_disk = os.path.isfile(target)
+        if on_disk:
+            if pc:
+                done_pcs.add(pc)
+            if low:
+                done_names.add(low)
                 try:
-                    try:
-                        rows = conn.execute(
-                            "SELECT d.target_path, d.total_bytes, d.state, u.url "
-                            "FROM downloads d LEFT JOIN downloads_url_chains u ON u.id = d.id "
-                            "WHERE d.state IN (0, 1)"
-                        ).fetchall()
-                    except sqlite3.OperationalError:
-                        rows = conn.execute(
-                            "SELECT target_path, total_bytes, state, '' FROM downloads WHERE state IN (0, 1)"
-                        ).fetchall()
-                finally:
-                    conn.close()
-            except (sqlite3.Error, OSError):
-                rows = []
+                    tb = int(total_bytes or 0)
+                except (TypeError, ValueError):
+                    tb = 0
+                if tb > 0:
+                    done_name_sizes.add((low, tb))
+                    if canon:
+                        done_canon_sizes.add((canon, tb))
+                    if tb >= LARGE_SIZE_MATCH_MIN:
+                        done_large_sizes.add(tb)
 
-            for target_path, total_bytes, state, url in rows:
-                pc = _extract_pick_code(url)
-                target = target_path or ""
-                name = Path(target).name if target else ""
-                low = name.casefold() if name else ""
-                if state == 0:
-                    if pc:
-                        downloading_pcs.add(pc)
-                    if low:
-                        downloading_names.add(low)
-                elif state == 1 and target:
-                    on_disk = target in disk_paths
-                    if not on_disk and resolved_root is not None:
-                        try:
-                            cand = Path(target)
-                            if not cand.is_symlink():
-                                real = cand.resolve()
-                                on_disk = real != resolved_root and real.is_relative_to(resolved_root) and real.is_file()
-                        except OSError:
-                            on_disk = False
-                    elif not on_disk and resolved_root is None:
-                        on_disk = os.path.isfile(target)
-                    if on_disk:
-                        if pc:
-                            done_pcs.add(pc)
-                        if low:
-                            done_names.add(low)
-                            try:
-                                tb = int(total_bytes or 0)
-                            except (TypeError, ValueError):
-                                tb = 0
-                            if tb > 0:
-                                done_name_sizes.add((low, tb))
-
-    return NasSnapshot(done_pcs, downloading_pcs, done_name_sizes, done_names, downloading_names, non_empty_dirs)
+    return NasSnapshot(
+        done_pcs,
+        downloading_pcs,
+        done_name_sizes,
+        done_names,
+        downloading_names,
+        non_empty_dirs,
+        done_canon_sizes=done_canon_sizes,
+        done_large_sizes=done_large_sizes,
+    )
 
 
 class NasTracker:

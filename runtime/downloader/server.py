@@ -472,7 +472,7 @@ class App:
                 pass
 
     def _offline_nas_states(self, tasks):
-        """Return {id(task): 'done' | 'downloading' | 'none'} for finished tasks in tasks."""
+        """Return {id(task): 'done' | 'downloading' | 'none' | 'unknown'} for finished tasks in tasks."""
         done_tasks = [task for task in tasks if _offline_state(task) == "done"]
         if not done_tasks:
             return {}
@@ -487,7 +487,14 @@ class App:
         for task in done_tasks:
             if str(task.get("file_category")) == "0":
                 cid = str(task.get("file_id") or "").strip()
-                states[id(task)] = snap.folder_state(resolved.get(cid), task.get("name") or "")
+                if cid and cid != "0" and cid.isdigit():
+                    if cid in resolved or self.nas.get_cached_folder(cid)[0]:
+                        states[id(task)] = snap.folder_state(resolved.get(cid), task.get("name") or "")
+                    else:
+                        fallback = snap.folder_state(None, task.get("name") or "")
+                        states[id(task)] = fallback if fallback == "done" else "unknown"
+                else:
+                    states[id(task)] = snap.folder_state(None, task.get("name") or "")
             else:
                 states[id(task)] = snap.file_state(
                     task.get("pick_code") or "", task.get("name") or "", _number(task.get("size"))
@@ -498,7 +505,7 @@ class App:
         if nas_filter == "done":
             return nas_state == "done"
         if nas_filter == "missing":
-            return nas_state != "done"
+            return nas_state not in ("done", "unknown")
         return True
 
     def _cached_offline_batch(self, stat, start_page, end_page):

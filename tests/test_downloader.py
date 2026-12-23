@@ -652,7 +652,36 @@ const LIST_OFFLINE_SRC = %s;
   assert.equal(fl.state, true);
   assert.deepEqual(fl.folders["50"].top, { pc: "pcaps1", n: "4k@feature.mkv", s: 2707784916 });
   assert.ok(calls[0].url.includes("limit=1150"), "FOLDER_LARGEST queries limit=1150 so aps fallback sees all files");
+  assert.ok(calls[0].url.includes("show_dir=1"), "FOLDER_LARGEST uses show_dir=1 so nested subdirectories are discovered");
   assert.ok(!calls.some(c => c.url.includes("webapi.115.com/files?")), "circuit breaker skipped throttled webapi.115.com/files");
+
+  // Nested subdirectory traversal: top-level has small promo + subdir 51, subdir 51 has subdir 52 with true 5GB video!
+  const prevFetch = ctx.fetch;
+  ctx.fetch = async (url, init) => {
+    const s = String(url);
+    if (s.includes("cid=60&")) {
+      return { status: 200, text: async () => JSON.stringify({ state: true, count: 2, data: [
+        { fid: "601", cid: "60", n: "promo.txt", pc: "pc601", s: 120 },
+        { cid: "61", pid: "60", n: "BDMV", pc: "pc61" },
+      ]}) };
+    }
+    if (s.includes("cid=61&")) {
+      return { status: 200, text: async () => JSON.stringify({ state: true, count: 1, data: [
+        { cid: "62", pid: "61", n: "STREAM", pc: "pc62" },
+      ]}) };
+    }
+    if (s.includes("cid=62&")) {
+      return { status: 200, text: async () => JSON.stringify({ state: true, count: 1, data: [
+        { fid: "621", cid: "62", n: "00001.m2ts", pc: "pc621", s: 5123456789 },
+      ]}) };
+    }
+    return prevFetch(url, init);
+  };
+  const nested = JSON.parse(JSON.stringify(await largestFn({ cids: ["60"] })));
+  ctx.fetch = prevFetch;
+  assert.equal(nested.state, true);
+  assert.equal(nested.folders["60"].ok, true);
+  assert.deepEqual(nested.folders["60"].top, { pc: "pc621", n: "00001.m2ts", s: 5123456789 });
 
   const fv = JSON.parse(JSON.stringify(await videosFn({ cid: "50" })));
   assert.equal(fv.state, true);
